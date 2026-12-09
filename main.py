@@ -679,6 +679,10 @@ async def approve_handler(callback: CallbackQuery, bot: Bot):
             WHERE id=?
         """, (claim["id"],))
 
-        new_completed = task["completed"] + 1
-        new_status = (
-      
+        
+new_completed = task["completed"] + 1
+new_status = (
+    "completed"
+    if new_completed >= task["quantity"]
+    else "active"
+)
