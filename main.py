@@ -710,7 +710,7 @@ async def approve_handler(callback: CallbackQuery, bot: Bot):
     try:
         await bot.send_message(
             worker_id,
-            "✅ <b>Задание подтверждено!</b>\\n\\n"
+            "✅ <b>Задание подтверждено!</b>\n\n"
             f"Тебе начислено: <b>{reward:,} BOOST</b>.",
             parse_mode="HTML"
         )
