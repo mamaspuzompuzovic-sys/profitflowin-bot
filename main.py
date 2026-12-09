@@ -725,3 +725,26 @@ async def approve_handler(callback: CallbackQuery, bot: Bot):
             )
         except Exception:
             pass
+
+# =========================================================
+# Application startup
+# =========================================================
+
+async def main():
+    if not BOT_TOKEN:
+        raise RuntimeError(
+            "BOT_TOKEN is not set. Add BOT_TOKEN in Railway Variables."
+        )
+
+    await init_db()
+
+    bot = Bot(token=BOT_TOKEN)
+    try:
+        print("BOOSTORA is starting...")
+        await dp.start_polling(bot)
+    finally:
+        await bot.session.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
