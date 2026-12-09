@@ -47,14 +47,14 @@ dp = Dispatcher()
 # Database
 # =========================================================
 
-async def db_connect():
-    db = await aiosqlite.connect(DB_PATH)
+def db_connect():
+    db = aiosqlite.connect(DB_PATH)
     db.row_factory = aiosqlite.Row
     return db
 
 
 async def init_db():
-    async with await db_connect() as db:
+    async with db_connect() as db:
         await db.execute("PRAGMA journal_mode=WAL")
 
         await db.execute("""
@@ -112,7 +112,7 @@ async def init_db():
 
 
 async def register_user(user_id, username=None, first_name=None, referrer=None):
-    async with await db_connect() as db:
+    async with db_connect() as db:
         await db.execute("""
             INSERT OR IGNORE INTO users
             (user_id, username, first_name, referrer)
@@ -127,7 +127,7 @@ async def register_user(user_id, username=None, first_name=None, referrer=None):
 
 
 async def get_user(user_id):
-    async with await db_connect() as db:
+    async with db_connect() as db:
         cursor = await db.execute(
             "SELECT * FROM users WHERE user_id=?", (user_id,)
         )
@@ -333,7 +333,7 @@ async def successful_payment_handler(message: Message):
 
     charge_id = payment.telegram_payment_charge_id
 
-    async with await db_connect() as db:
+    async with db_connect() as db:
         await db.execute("BEGIN IMMEDIATE")
 
         cursor = await db.execute(
@@ -423,7 +423,7 @@ async def create_task_handler(message: Message):
     fee = math.ceil(budget * COMMISSION)
     total = budget + fee
 
-    async with await db_connect() as db:
+    async with db_connect() as db:
         await db.execute("BEGIN IMMEDIATE")
 
         cursor = await db.execute(
@@ -477,7 +477,7 @@ async def create_task_handler(message: Message):
 
 @dp.callback_query(F.data == "tasks")
 async def tasks_handler(callback: CallbackQuery):
-    async with await db_connect() as db:
+    async with db_connect() as db:
         cursor = await db.execute("""
             SELECT * FROM tasks
             WHERE status='active' AND completed < quantity
@@ -523,7 +523,7 @@ async def claim_handler(callback: CallbackQuery):
         await callback.answer("Доступ ограничен.", show_alert=True)
         return
 
-    async with await db_connect() as db:
+    async with db_connect() as db:
         cursor = await db.execute(
             "SELECT * FROM tasks WHERE id=? AND status='active'",
             (task_id,)
@@ -575,7 +575,7 @@ async def proof_handler(message: Message, bot: Bot):
     task_id = int(parts[1])
     proof = parts[2][:1000]
 
-    async with await db_connect() as db:
+    async with db_connect() as db:
         cursor = await db.execute("""
             SELECT c.id, t.owner_id, t.reward
             FROM claims c
@@ -632,7 +632,7 @@ async def approve_handler(callback: CallbackQuery, bot: Bot):
     task_id = int(parts[1])
     worker_id = int(parts[2])
 
-    async with await db_connect() as db:
+    async with db_connect() as db:
         await db.execute("BEGIN IMMEDIATE")
 
         cursor = await db.execute(
