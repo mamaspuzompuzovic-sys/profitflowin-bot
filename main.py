@@ -1,151 +1,684 @@
-"""
-Telegram earning bot starter (Python 3.11+, aiogram 3).
-Features: product catalog, Telegram Stars payments, referral tracking, SQLite orders.
-Set BOT_TOKEN and ADMIN_ID environment variables before running.
 
-Install:
-    pip install aiogram aiosqlite
-Run:
-    BOT_TOKEN="123:token" ADMIN_ID="123456789" python bot.py
-
-Edit PRODUCTS below before launch. Telegram Stars are for digital goods/services.
-"""
 import asyncio
+import math
 import os
+import re
+from datetime import datetime, timezone
+
 import aiosqlite
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart, Command
+from aiogram.filters import Command, CommandStart
 from aiogram.types import (
-    Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
-    LabeledPrice, PreCheckoutQuery
+    Message,
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    LabeledPrice,
+    PreCheckoutQuery,
 )
 
-TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-DB = "bot.sqlite3"
+# =========================================================
+# BOOSTORA — configuration
+# =========================================================
 
-# Replace these examples with the digital product/service you actually sell.
-PRODUCTS = {
-    "guide": {"title": "Цифровой гайд", "description": "Полезный цифровой материал", "stars": 100},
-    "service": {"title": "Консультация", "description": "Персональная онлайн-консультация", "stars": 250},
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+DB_PATH = os.getenv("DB_PATH", "boostora.sqlite3")
+
+APP_NAME = "BOOSTORA"
+CURRENCY = "BOOST"
+COMMISSION = 0.10
+
+# Telegram Stars -> internal BOOST
+STAR_PACKAGES = {
+    50: 90_000,
+    2499: 4_500_000,
+}
+
+MIN_REWARD = {
+    "reaction": 750,
+    "subscription": 900,
 }
 
 dp = Dispatcher()
 
+
+# =========================================================
+# Database
+# =========================================================
+
+async def db_connect():
+    db = await aiosqlite.connect(DB_PATH)
+    db.row_factory = aiosqlite.Row
+    return db
+
+
 async def init_db():
-    async with aiosqlite.connect(DB) as db:
-        await db.execute("""CREATE TABLE IF NOT EXISTS users (
-            user_id INTEGER PRIMARY KEY, referrer INTEGER, joined_at TEXT DEFAULT CURRENT_TIMESTAMP
-        )""")
-        await db.execute("""CREATE TABLE IF NOT EXISTS orders (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, product_id TEXT,
-            charge_id TEXT UNIQUE, stars INTEGER, paid_at TEXT DEFAULT CURRENT_TIMESTAMP
-        )""")
+    async with await db_connect() as db:
+        await db.execute("PRAGMA journal_mode=WAL")
+
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                first_name TEXT,
+                balance INTEGER NOT NULL DEFAULT 0,
+                referrer INTEGER,
+                warnings INTEGER NOT NULL DEFAULT 0,
+                banned INTEGER NOT NULL DEFAULT 0,
+                joined_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                link TEXT NOT NULL,
+                reward INTEGER NOT NULL,
+                quantity INTEGER NOT NULL,
+                completed INTEGER NOT NULL DEFAULT 0,
+                remaining_budget INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS claims (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL,
+                worker_id INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'claimed',
+                proof TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(task_id, worker_id)
+            )
+        """)
+
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS payments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                charge_id TEXT NOT NULL UNIQUE,
+                stars INTEGER NOT NULL,
+                boost INTEGER NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
         await db.commit()
 
-def main_kb():
+
+async def register_user(user_id, username=None, first_name=None, referrer=None):
+    async with await db_connect() as db:
+        await db.execute("""
+            INSERT OR IGNORE INTO users
+            (user_id, username, first_name, referrer)
+            VALUES (?, ?, ?, ?)
+        """, (user_id, username, first_name, referrer))
+        await db.execute("""
+            UPDATE users
+            SET username=?, first_name=?
+            WHERE user_id=?
+        """, (username, first_name, user_id))
+        await db.commit()
+
+
+async def get_user(user_id):
+    async with await db_connect() as db:
+        cursor = await db.execute(
+            "SELECT * FROM users WHERE user_id=?", (user_id,)
+        )
+        return await cursor.fetchone()
+
+
+def main_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🛍 Каталог", callback_data="catalog")],
-        [InlineKeyboardButton(text="👥 Моя реферальная ссылка", callback_data="ref")],
-        [InlineKeyboardButton(text="ℹ️ Помощь", callback_data="help")]
+        [
+            InlineKeyboardButton(
+                text="👤 Профиль",
+                callback_data="profile"
+            ),
+            InlineKeyboardButton(
+                text="💎 Пополнить",
+                callback_data="topup"
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text="📋 Задания",
+                callback_data="tasks"
+            ),
+            InlineKeyboardButton(
+                text="➕ Создать задание",
+                callback_data="create_help"
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text="🔗 Реферальная ссылка",
+                callback_data="ref"
+            ),
+            InlineKeyboardButton(
+                text="ℹ️ Помощь",
+                callback_data="help"
+            ),
+        ],
     ])
 
+
+async def is_banned(user_id):
+    user = await get_user(user_id)
+    return not user or bool(user["banned"])
+
+
+# =========================================================
+# Start and profile
+# =========================================================
+
 @dp.message(CommandStart())
-async def start(message: Message, bot: Bot):
-    args = message.text.split(maxsplit=1)
+async def start_handler(message: Message):
     referrer = None
-    if len(args) > 1 and args[1].startswith("ref_"):
-        try:
-            candidate = int(args[1][4:])
+    args = (message.text or "").split(maxsplit=1)
+
+    if len(args) > 1:
+        payload = args[1].strip()
+        if payload.startswith("ref_") and payload[4:].isdigit():
+            candidate = int(payload[4:])
             if candidate != message.from_user.id:
                 referrer = candidate
-        except ValueError:
-            pass
-    async with aiosqlite.connect(DB) as db:
-        await db.execute("INSERT OR IGNORE INTO users(user_id, referrer) VALUES(?, ?)",
-                         (message.from_user.id, referrer))
-        await db.commit()
-    await message.answer(
-        "Добро пожаловать! Здесь можно выбрать и оплатить цифровой продукт.",
-        reply_markup=main_kb()
+
+    await register_user(
+        message.from_user.id,
+        message.from_user.username,
+        message.from_user.first_name,
+        referrer
     )
 
-@dp.callback_query(F.data == "catalog")
-async def catalog(call: CallbackQuery):
-    rows = [[InlineKeyboardButton(
-        text=f'{p["title"]} — ⭐ {p["stars"]}',
-        callback_data=f"buy:{pid}"
-    )] for pid, p in PRODUCTS.items()]
-    await call.message.edit_text("Выберите продукт:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
-    await call.answer()
-
-@dp.callback_query(F.data.startswith("buy:"))
-async def buy(call: CallbackQuery, bot: Bot):
-    pid = call.data.split(":", 1)[1]
-    product = PRODUCTS.get(pid)
-    if not product:
-        await call.answer("Товар не найден", show_alert=True)
+    if await is_banned(message.from_user.id):
+        await message.answer("⛔ Доступ к BOOSTORA ограничен.")
         return
-    await bot.send_invoice(
-        chat_id=call.from_user.id,
-        title=product["title"],
-        description=product["description"],
-        payload=f"product:{pid}:user:{call.from_user.id}",
-        currency="XTR",
-        prices=[LabeledPrice(label=product["title"], amount=product["stars"])],
-        provider_token=""
+
+    await message.answer(
+        "✨ <b>BOOSTORA</b>\n"
+        "Платформа заданий и вознаграждений.\n\n"
+        "Выполняй задания, получай BOOST или создавай "
+        "собственные задания.\n\n"
+        "Выбери нужный раздел:",
+        reply_markup=main_keyboard(),
+        parse_mode="HTML"
     )
-    await call.answer()
+
+
+@dp.callback_query(F.data == "profile")
+async def profile_handler(callback: CallbackQuery):
+    user = await get_user(callback.from_user.id)
+
+    if not user:
+        await callback.answer("Сначала нажми /start", show_alert=True)
+        return
+
+    await callback.message.edit_text(
+        "👤 <b>ТВОЙ ПРОФИЛЬ</b>\n\n"
+        f"🆔 ID: <code>{user['user_id']}</code>\n"
+        f"💎 Баланс: <b>{user['balance']:,} BOOST</b>\n"
+        f"⚠️ Предупреждения: {user['warnings']}\n\n"
+        "Добро пожаловать в BOOSTORA!",
+        reply_markup=main_keyboard(),
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+# =========================================================
+# Stars payments
+# =========================================================
+
+@dp.callback_query(F.data == "topup")
+async def topup_handler(callback: CallbackQuery):
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="50 ⭐ — 90 000 BOOST",
+                callback_data="buy_50"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="2499 ⭐ — 4 500 000 BOOST",
+                callback_data="buy_2499"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="⬅️ Назад",
+                callback_data="profile"
+            )
+        ],
+    ])
+
+    await callback.message.edit_text(
+        "💎 <b>ПОПОЛНЕНИЕ BOOST</b>\n\n"
+        "Выбери пакет Telegram Stars.\n"
+        "BOOST — внутренняя валюта платформы, "
+        "не являющаяся денежным балансом.",
+        reply_markup=keyboard,
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("buy_"))
+async def buy_handler(callback: CallbackQuery, bot: Bot):
+    stars = int(callback.data.split("_")[1])
+
+    if stars not in STAR_PACKAGES:
+        await callback.answer("Неизвестный пакет.", show_alert=True)
+        return
+
+    await bot.send_invoice(
+        chat_id=callback.from_user.id,
+        title="BOOSTORA — пополнение",
+        description=f"{STAR_PACKAGES[stars]:,} BOOST",
+        payload=f"boostora_topup_{stars}",
+        currency="XTR",
+        prices=[
+            LabeledPrice(
+                label=f"{STAR_PACKAGES[stars]:,} BOOST",
+                amount=stars
+            )
+        ],
+    )
+    await callback.answer()
+
 
 @dp.pre_checkout_query()
-async def pre_checkout(query: PreCheckoutQuery):
+async def pre_checkout_handler(query: PreCheckoutQuery):
+    parts = query.invoice_payload.split("_")
+
+    if len(parts) != 3 or parts[0] != "boostora" or parts[1] != "topup":
+        await query.answer(
+            ok=False,
+            error_message="Некорректный платёж."
+        )
+        return
+
+    try:
+        stars = int(parts[2])
+    except ValueError:
+        await query.answer(ok=False, error_message="Ошибка пакета.")
+        return
+
+    if stars not in STAR_PACKAGES or query.total_amount != stars:
+        await query.answer(
+            ok=False,
+            error_message="Сумма платежа не совпадает."
+        )
+        return
+
     await query.answer(ok=True)
 
+
 @dp.message(F.successful_payment)
-async def successful_payment(message: Message):
+async def successful_payment_handler(message: Message):
     payment = message.successful_payment
-    payload = payment.invoice_payload.split(":")
-    pid = payload[1] if len(payload) > 1 else "unknown"
-    async with aiosqlite.connect(DB) as db:
-        await db.execute(
-            "INSERT OR IGNORE INTO orders(user_id, product_id, charge_id, stars) VALUES(?,?,?,?)",
-            (message.from_user.id, pid, payment.telegram_payment_charge_id, payment.total_amount)
-        )
-        await db.commit()
-    await message.answer("✅ Оплата прошла! Спасибо за покупку. Напишите администратору для получения товара.")
+    stars = payment.total_amount
+    boost = STAR_PACKAGES.get(stars)
 
-@dp.callback_query(F.data == "ref")
-async def referral(call: CallbackQuery, bot: Bot):
-    me = await bot.get_me()
-    link = f"https://t.me/{me.username}?start=ref_{call.from_user.id}"
-    async with aiosqlite.connect(DB) as db:
-        cur = await db.execute("SELECT COUNT(*) FROM users WHERE referrer=?", (call.from_user.id,))
-        count = (await cur.fetchone())[0]
-    await call.message.answer(f"Ваша ссылка:\n{link}\n\nПриглашено пользователей: {count}")
-    await call.answer()
-
-@dp.callback_query(F.data == "help")
-async def help_cb(call: CallbackQuery):
-    await call.message.answer("Каталог — для покупки. По вопросам получения заказа: обратитесь к администратору.")
-    await call.answer()
-
-@dp.message(Command("stats"))
-async def stats(message: Message):
-    if message.from_user.id != ADMIN_ID:
+    if not boost or payment.currency != "XTR":
+        await message.answer("⚠️ Не удалось распознать платёж.")
         return
-    async with aiosqlite.connect(DB) as db:
-        users = (await (await db.execute("SELECT COUNT(*) FROM users")).fetchone())[0]
-        orders, revenue = await (await db.execute(
-            "SELECT COUNT(*), COALESCE(SUM(stars),0) FROM orders"
-        )).fetchone()
-    await message.answer(f"Пользователи: {users}\nОплаченные заказы: {orders}\nПолучено: ⭐ {revenue}")
 
-async def main():
-    if not TOKEN:
-        raise RuntimeError("Set BOT_TOKEN environment variable.")
-    await init_db()
-    bot = Bot(TOKEN)
-    await dp.start_polling(bot)
+    charge_id = payment.telegram_payment_charge_id
 
-if __name__ == "__main__":
-    asyncio.run(main())
+    async with await db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+
+        cursor = await db.execute(
+            "SELECT id FROM payments WHERE charge_id=?",
+            (charge_id,)
+        )
+        existing = await cursor.fetchone()
+
+        if existing:
+            await db.rollback()
+            await message.answer("Этот платёж уже был обработан.")
+            return
+
+        await db.execute("""
+            INSERT INTO payments (user_id, charge_id, stars, boost)
+            VALUES (?, ?, ?, ?)
+        """, (message.from_user.id, charge_id, stars, boost))
+
+        await db.execute("""
+            UPDATE users SET balance=balance+?
+            WHERE user_id=?
+        """, (boost, message.from_user.id))
+
+        await db.commit()
+
+    await message.answer(
+        "✅ <b>ПЛАТЁЖ УСПЕШЕН</b>\n\n"
+        f"Начислено: <b>{boost:,} BOOST</b>",
+        parse_mode="HTML",
+        reply_markup=main_keyboard()
+    )
+
+
+# =========================================================
+# Tasks
+# =========================================================
+
+@dp.message(Command("task"))
+async def create_task_handler(message: Message):
+    if await is_banned(message.from_user.id):
+        await message.answer("⛔ Доступ ограничен.")
+        return
+
+    parts = (message.text or "").split()
+
+    if len(parts) != 5:
+        await message.answer(
+            "➕ <b>Создание задания</b>\n\n"
+            "Формат:\n"
+            "<code>/task reaction https://t.me/channel 750 10</code>\n\n"
+            "Или подписка:\n"
+            "<code>/task subscription https://t.me/channel 900 10</code>\n\n"
+            "Параметры: тип, ссылка, награда за действие, количество.",
+            parse_mode="HTML"
+        )
+        return
+
+    _, kind, link, reward_text, quantity_text = parts
+
+    if kind not in MIN_REWARD:
+        await message.answer("Тип: reaction или subscription.")
+        return
+
+    if not link.startswith(("https://", "http://")):
+        await message.answer("Укажи корректную ссылку, начинающуюся с https://")
+        return
+
+    if not re.match(r"^\d+$", reward_text) or not re.match(r"^\d+$", quantity_text):
+        await message.answer("Награда и количество должны быть числами.")
+        return
+
+    reward = int(reward_text)
+    quantity = int(quantity_text)
+
+    if reward < MIN_REWARD[kind]:
+        await message.answer(
+            f"Минимальная награда для этого типа: "
+            f"{MIN_REWARD[kind]} BOOST."
+        )
+        return
+
+    if quantity < 1 or quantity > 1000:
+        await message.answer("Количество должно быть от 1 до 1000.")
+        return
+
+    budget = reward * quantity
+    fee = math.ceil(budget * COMMISSION)
+    total = budget + fee
+
+    async with await db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+
+        cursor = await db.execute(
+            "SELECT balance FROM users WHERE user_id=?",
+            (message.from_user.id,)
+        )
+        user = await cursor.fetchone()
+
+        if not user or user["balance"] < total:
+            await db.rollback()
+            await message.answer(
+                "Недостаточно BOOST.\n\n"
+                f"Награды: {budget:,} BOOST\n"
+                f"Комиссия 10%: {fee:,} BOOST\n"
+                f"Всего нужно: {total:,} BOOST"
+            )
+            return
+
+        await db.execute(
+            "UPDATE users SET balance=balance-? WHERE user_id=?",
+            (total, message.from_user.id)
+        )
+
+        cursor = await db.execute("""
+            INSERT INTO tasks
+            (owner_id, kind, link, reward, quantity, remaining_budget)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (
+            message.from_user.id,
+            kind,
+            link,
+            reward,
+            quantity,
+            budget
+        ))
+
+        task_id = cursor.lastrowid
+        await db.commit()
+
+    await message.answer(
+        "✅ <b>ЗАДАНИЕ СОЗДАНО</b>\n\n"
+        f"Номер: #{task_id}\n"
+        f"Тип: {kind}\n"
+        f"Награда: {reward:,} BOOST\n"
+        f"Количество: {quantity}\n"
+        f"Комиссия: {fee:,} BOOST\n\n"
+        "Средства за награды зарезервированы.",
+        parse_mode="HTML"
+    )
+
+
+@dp.callback_query(F.data == "tasks")
+async def tasks_handler(callback: CallbackQuery):
+    async with await db_connect() as db:
+        cursor = await db.execute("""
+            SELECT * FROM tasks
+            WHERE status='active' AND completed < quantity
+            ORDER BY id DESC LIMIT 10
+        """)
+        tasks = await cursor.fetchall()
+
+    if not tasks:
+        await callback.message.edit_text(
+            "📋 Сейчас активных заданий нет.",
+            reply_markup=main_keyboard()
+        )
+        await callback.answer()
+        return
+
+    for task in tasks:
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(
+                text="Выполнить",
+                callback_data=f"claim_{task['id']}"
+            )
+        ]])
+
+        await callback.message.answer(
+            f"📌 <b>Задание #{task['id']}</b>\n\n"
+            f"Тип: {task['kind']}\n"
+            f"Награда: <b>{task['reward']:,} BOOST</b>\n"
+            f"Осталось: {task['quantity'] - task['completed']}\n"
+            f"Ссылка: {task['link']}",
+            reply_markup=keyboard,
+            parse_mode="HTML"
+        )
+
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("claim_"))
+async def claim_handler(callback: CallbackQuery):
+    task_id = int(callback.data.split("_")[1])
+    user_id = callback.from_user.id
+
+    if await is_banned(user_id):
+        await callback.answer("Доступ ограничен.", show_alert=True)
+        return
+
+    async with await db_connect() as db:
+        cursor = await db.execute(
+            "SELECT * FROM tasks WHERE id=? AND status='active'",
+            (task_id,)
+        )
+        task = await cursor.fetchone()
+
+        if not task:
+            await callback.answer("Задание недоступно.", show_alert=True)
+            return
+
+        if task["owner_id"] == user_id:
+            await callback.answer("Нельзя выполнять своё задание.", show_alert=True)
+            return
+
+        if task["completed"] >= task["quantity"]:
+            await callback.answer("Все места заняты.", show_alert=True)
+            return
+
+        try:
+            await db.execute("""
+                INSERT INTO claims (task_id, worker_id)
+                VALUES (?, ?)
+            """, (task_id, user_id))
+            await db.commit()
+        except aiosqlite.IntegrityError:
+            await callback.answer("Ты уже откликался на это задание.", show_alert=True)
+            return
+
+    await callback.message.answer(
+        f"Ты взял задание #{task_id}.\n\n"
+        f"Ссылка: {task['link']}\n\n"
+        f"После выполнения отправь подтверждение:\n"
+        f"<code>/proof {task_id} текст_подтверждения</code>",
+        parse_mode="HTML"
+    )
+    await callback.answer("Задание принято!")
+
+
+@dp.message(Command("proof"))
+async def proof_handler(message: Message, bot: Bot):
+    parts = (message.text or "").split(maxsplit=2)
+
+    if len(parts) < 3 or not parts[1].isdigit():
+        await message.answer(
+            "Формат: /proof ID задания описание или ссылка на доказательство"
+        )
+        return
+
+    task_id = int(parts[1])
+    proof = parts[2][:1000]
+
+    async with await db_connect() as db:
+        cursor = await db.execute("""
+            SELECT c.id, t.owner_id, t.reward
+            FROM claims c
+            JOIN tasks t ON t.id=c.task_id
+            WHERE c.task_id=? AND c.worker_id=?
+            AND c.status='claimed' AND t.status='active'
+        """, (task_id, message.from_user.id))
+        claim = await cursor.fetchone()
+
+        if not claim:
+            await message.answer("Активное задание не найдено.")
+            return
+
+        await db.execute("""
+            UPDATE claims SET status='submitted', proof=?
+            WHERE id=?
+        """, (proof, claim["id"]))
+        await db.commit()
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="✅ Подтвердить и выплатить",
+            callback_data=f"approve_{task_id}_{message.from_user.id}"
+        )
+    ]])
+
+    try:
+        await bot.send_message(
+            claim["owner_id"],
+            f"📩 <b>Новое подтверждение</b>\n\n"
+            f"Задание: #{task_id}\n"
+            f"Исполнитель: <code>{message.from_user.id}</code>\n"
+            f"Доказательство: {proof}",
+            reply_markup=keyboard,
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
+
+    await message.answer(
+        "📨 Подтверждение отправлено владельцу задания. "
+        "Ожидай проверки."
+    )
+
+
+@dp.callback_query(F.data.startswith("approve_"))
+async def approve_handler(callback: CallbackQuery, bot: Bot):
+    parts = callback.data.split("_")
+
+    if len(parts) != 3:
+        await callback.answer("Ошибка запроса.", show_alert=True)
+        return
+
+    task_id = int(parts[1])
+    worker_id = int(parts[2])
+
+    async with await db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+
+        cursor = await db.execute(
+            "SELECT * FROM tasks WHERE id=?",
+            (task_id,)
+        )
+        task = await cursor.fetchone()
+
+        cursor = await db.execute("""
+            SELECT * FROM claims
+            WHERE task_id=? AND worker_id=? AND status='submitted'
+        """, (task_id, worker_id))
+        claim = await cursor.fetchone()
+
+        if not task or not claim:
+            await db.rollback()
+            await callback.answer("Заявка уже обработана.", show_alert=True)
+            return
+
+        if callback.from_user.id != task["owner_id"]:
+            await db.rollback()
+            await callback.answer("Только владелец задания может подтвердить.", show_alert=True)
+            return
+
+        if task["status"] != "active" or task["completed"] >= task["quantity"]:
+            await db.rollback()
+            await callback.answer("Задание уже закрыто.", show_alert=True)
+            return
+
+        reward = task["reward"]
+
+        if task["remaining_budget"] < reward:
+            await db.rollback()
+            await callback.answer("Недостаточно средств в резерве.", show_alert=True)
+            return
+
+        await db.execute("""
+            UPDATE users SET balance=balance+?
+            WHERE user_id=?
+        """, (reward, worker_id))
+
+        await db.execute("""
+            UPDATE claims SET status='approved'
+            WHERE id=?
+        """, (claim["id"],))
+
+        new_completed = task["completed"] + 1
+        new_status = (
+      
