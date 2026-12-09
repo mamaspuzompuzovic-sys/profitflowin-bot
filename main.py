@@ -3,6 +3,7 @@ import asyncio
 import math
 import os
 import re
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 import aiosqlite
@@ -47,10 +48,11 @@ dp = Dispatcher()
 # Database
 # =========================================================
 
-def db_connect():
-    db = aiosqlite.connect(DB_PATH)
-    db.row_factory = aiosqlite.Row
-    return db
+@asynccontextmanager
+async def db_connect():
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        yield db
 
 
 async def init_db():
