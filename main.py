@@ -679,10 +679,49 @@ async def approve_handler(callback: CallbackQuery, bot: Bot):
             WHERE id=?
         """, (claim["id"],))
 
-        
-new_completed = task["completed"] + 1
-new_status = (
-    "completed"
-    if new_completed >= task["quantity"]
-    else "active"
-)
+        new_completed = task["completed"] + 1
+        new_status = (
+            "completed"
+            if new_completed >= task["quantity"]
+            else "active"
+        )
+        new_remaining_budget = task["remaining_budget"] - reward
+
+        await db.execute("""
+            UPDATE tasks
+            SET completed=?, remaining_budget=?, status=?
+            WHERE id=?
+        """, (
+            new_completed,
+            new_remaining_budget,
+            new_status,
+            task_id
+        ))
+
+        await db.commit()
+
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+    await callback.answer("Выплата подтверждена!")
+
+    try:
+        await bot.send_message(
+            worker_id,
+            "✅ <b>Задание подтверждено!</b>\\n\\n"
+            f"Тебе начислено: <b>{reward:,} BOOST</b>.",
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
+
+    if new_status == "completed":
+        try:
+            await bot.send_message(
+                task["owner_id"],
+                f"🏁 Задание #{task_id} полностью выполнено."
+            )
+        except Exception:
+            pass
