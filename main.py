@@ -1179,11 +1179,11 @@ async def task_wizard_text_input(message: Message, bot: Bot):
             return
         username = "@" + message.from_user.username if message.from_user.username else "не указан"
         notification = (
-            "📨 <b>НОВОЕ ОБРАЩЕНИЕ В BOOSTORA</b>\\n"
-            f"Пользователь: {html.escape(message.from_user.full_name or 'не указано')}\\n"
-            f"Telegram ID: <code>{uid}</code>\\n"
-            f"Username: {html.escape(username)}\\n\\n"
-            f"<b>Сообщение:</b>\\n{html.escape(body)}\\n\\n"
+            "📨 <b>НОВОЕ ОБРАЩЕНИЕ В BOOSTORA</b>\n"
+            f"Пользователь: {html.escape(message.from_user.full_name or 'не указано')}\n"
+            f"Telegram ID: <code>{uid}</code>\n"
+            f"Username: {html.escape(username)}\n\n"
+            f"<b>Сообщение:</b>\n{html.escape(body)}\n\n"
             f'<a href="tg://user?id={uid}">Открыть чат с пользователем</a>'
         )
         try:
@@ -2192,8 +2192,8 @@ async def help_handler(callback: CallbackQuery):
         [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="home")],
     ])
     await safe_edit(callback.message,
-        "🆘 <b>ЦЕНТР ПОМОЩИ BOOSTORA</b>\\n\\n"
-        "Выбери удобный способ связи.\\n"
+        "🆘 <b>ЦЕНТР ПОМОЩИ BOOSTORA</b>\n\n"
+        "Выбери удобный способ связи.\n"
         "⏱ Ориентировочное время ответа: <b>до 3 часов</b>. В загруженные периоды ответ может занять больше времени.",
         kb)
     await callback.answer()
@@ -2208,7 +2208,7 @@ async def help_telegram_handler(callback: CallbackQuery):
         await db.commit()
     help_message_states[callback.from_user.id] = True
     await safe_edit(callback.message,
-        "💬 <b>ОБРАЩЕНИЕ АДМИНИСТРАТОРУ</b>\\n\\n"
+        "💬 <b>ОБРАЩЕНИЕ АДМИНИСТРАТОРУ</b>\n\n"
         "Напиши следующим сообщением суть вопроса. Текст и твой Telegram ID будут отправлены владельцу BOOSTORA. "
         "Не отправляй пароли, коды входа и данные банковских карт.",
         InlineKeyboardMarkup(inline_keyboard=[
