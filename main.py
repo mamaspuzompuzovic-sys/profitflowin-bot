@@ -43,6 +43,66 @@ STAR_PACKAGES = {stars: stars * 1_550 for stars in (
 MIN_REWARD = {"reaction": 750, "subscription": 900}
 MAX_TASKS_PER_USER = 20
 MAX_TASK_QUANTITY = 1000
+TERMS_VERSION = "2026-12-10-v1"
+PRIVACY_VERSION = "2026-12-10-v1"
+
+TERMS_TEXT = """📜 <b>ПРАВИЛА BOOSTORA</b>
+
+<b>1. Общие положения</b>
+BOOSTORA — платформа заданий и внутреннего учёта вознаграждений. Используя сервис, вы соглашаетесь соблюдать эти правила.
+
+<b>2. Честное использование</b>
+• Выполняйте задания самостоятельно и по инструкции.
+• Запрещены боты, накрутка, мультиаккаунты для получения преимуществ, поддельные доказательства и обман заказчиков.
+• Запрещены угрозы, спам, вредоносные действия, незаконный контент и задания, нарушающие права других лиц.
+• Нельзя размещать задания, требующие раскрытия паролей, кодов подтверждения или доступа к личным аккаунтам.
+
+<b>3. BOOST и платежи</b>
+BOOST — внутренняя единица платформы, не деньги, не электронные деньги и не криптовалюта. Пользовательский вывод BOOST в реальные деньги не предусмотрен. Пополнение может обрабатываться через Telegram Stars. Вознаграждения, комиссии, отмены и возвраты отображаются в интерфейсе; условия конкретной операции показываются до подтверждения.
+
+<b>4. Задания и споры</b>
+Заказчик обязан указывать выполнимые и законные условия. Исполнитель должен предоставить достоверное подтверждение, если оно требуется. При споре администрация может запросить пояснения и проверить историю операции.
+
+<b>5. Безопасность и блокировки</b>
+За серьёзное подтверждённое мошенничество доступ может быть автоматически ограничен. При неоднозначной ситуации решение может быть передано на проверку. Заблокированный пользователь вправе подать апелляцию командой /appeal с объяснением.
+
+<b>6. Ограничение доступа</b>
+Администрация может приостанавливать задания, ограничивать функции и удалять незаконный или вредоносный контент для защиты пользователей и сервиса.
+
+<b>7. Изменения</b>
+Правила могут обновляться. При существенном изменении сервис запросит повторное согласие с новой версией.
+
+<b>8. Поддержка</b>
+По вопросам правил и спорных операций используйте кнопку обращения в разделе конфиденциальности или доступные средства связи с владельцем бота."""
+
+PRIVACY_TEXT = """🔒 <b>ПОЛИТИКА КОНФИДЕНЦИАЛЬНОСТИ BOOSTORA</b>
+
+<b>1. Кто обрабатывает данные</b>
+Сервисом управляет владелец Telegram-бота BOOSTORA. Его юридическое имя, почтовый адрес и отдельный контактный email пока не указаны в боте; это необходимо дополнить до публичного запуска. Запрос по данным можно отправить кнопкой ниже — обращение будет передано администратору бота.
+
+<b>2. Какие данные обрабатываются</b>
+В зависимости от использования сервиса могут обрабатываться: Telegram ID, username и имя; дата регистрации, реферальная связь и баланс BOOST; созданные задания, ссылки, параметры, статусы и история заявок; текст/идентификаторы присланных подтверждений; данные кампаний продвижения и публичных каналов; история начислений и списаний; сведения о платежах Telegram Stars и возвратах (включая идентификатор операции, сумму и дату); события безопасности, блокировки и тексты апелляций; версия и время принятия правил и политики.
+
+<b>3. Для чего и на каком основании</b>
+Данные используются для регистрации и работы аккаунта, выполнения заданий, расчёта BOOST, обработки платежей и возвратов, поддержки, предотвращения мошенничества и соблюдения применимых требований. В зависимости от ситуации основаниями могут быть исполнение пользовательского соглашения, законный интерес в безопасности сервиса, согласие на принятие документов и юридические обязанности. Точный выбор основания зависит от конкретной операции и применимого закона.
+
+<b>4. Передача и инфраструктура</b>
+Бот работает через Telegram; платежи Stars обрабатываются инфраструктурой Telegram. Для размещения приложения используется Railway. Эти поставщики могут обрабатывать технические данные в объёме, необходимом для предоставления своих услуг, по собственным условиям и политикам. Данные не продаются рекламодателям. Администратор получает доступ к сведениям, необходимым для управления сервисом, рассмотрения споров и безопасности.
+
+<b>5. Сроки хранения</b>
+Данные хранятся столько, сколько необходимо для работы аккаунта, учёта операций, рассмотрения споров и защиты от злоупотреблений. Финансовые и защитные записи могут сохраняться дольше, если это требуется законом или необходимо для обоснования/защиты требований. Конкретные сроки хранения должны быть определены оператором отдельно; удаление аккаунта не всегда означает немедленное удаление записей об операциях.
+
+<b>6. Ваши права</b>
+В зависимости от применимого законодательства вы можете запросить доступ, исправление, удаление или ограничение обработки данных, возразить против обработки либо отозвать согласие там, где обработка основана на согласии. Также может быть доступно обращение в надзорный орган. Для запроса нажмите кнопку ниже и опишите, что требуется. Перед выполнением запроса может потребоваться подтверждение владения Telegram-аккаунтом.
+
+<b>7. Безопасность</b>
+Используются ограничения частоты действий, контроль доступа, журналирование событий безопасности и меры защиты инфраструктуры. Ни один способ хранения или передачи данных не гарантирует абсолютную безопасность.
+
+<b>8. Дети</b>
+Сервис не предназначен для лиц, которые не достигли возраста, необходимого для самостоятельного согласия на использование сервиса и обработку данных по применимому законодательству.
+
+<b>9. Изменения и важное замечание</b>
+При существенном изменении политики бот запросит повторное согласие. Этот текст — информационная версия политики, а не юридическое заключение. До публичного запуска владельцу необходимо добавить юридические реквизиты, контакт, конкретные сроки хранения и проверить применимость требований законодательства."""
 
 dp = Dispatcher()
 
@@ -103,6 +163,25 @@ class SecurityMiddleware(BaseMiddleware):
             elif isinstance(event, Message):
                 await event.answer("⛔ Доступ ограничен.")
             return None
+
+        # Until the current versions are accepted, only /start and policy/consent
+        # callbacks are available. Confirmed payments above are always processed.
+        if isinstance(event, Message):
+            allowed_message = (event.text or "").strip().lower().startswith("/start")
+            if not allowed_message:
+                await event.answer("🔒 Сначала ознакомься с правилами и политикой конфиденциальности через /start.")
+                return None
+        elif isinstance(event, CallbackQuery):
+            allowed_callbacks = {"terms_show", "privacy_show", "consent_accept", "consent_decline", "consent_back", "privacy_request"}
+            if event.data not in allowed_callbacks:
+                async with db_connect() as db:
+                    consent = await (await db.execute(
+                        "SELECT 1 FROM user_consents WHERE user_id=? AND terms_version=? AND privacy_version=?",
+                        (user.id, TERMS_VERSION, PRIVACY_VERSION)
+                    )).fetchone()
+                if not consent:
+                    await event.answer("Сначала прими правила и политику.", show_alert=True)
+                    return None
         return await handler(event, data)
 
 
@@ -184,6 +263,10 @@ async def init_db():
             resolved_at TEXT
         )""")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_appeals_status ON security_appeals(status, id DESC)")
+        await db.execute("""CREATE TABLE IF NOT EXISTS user_consents (
+            user_id INTEGER PRIMARY KEY, terms_version TEXT NOT NULL,
+            privacy_version TEXT NOT NULL, accepted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""")
         await db.execute("""CREATE TABLE IF NOT EXISTS schema_migrations (
             name TEXT PRIMARY KEY, applied_at TEXT DEFAULT CURRENT_TIMESTAMP
         )""")
@@ -320,6 +403,8 @@ def main_keyboard():
         [InlineKeyboardButton(text="📊 Мои задания", callback_data="task_owner_list")],
         [InlineKeyboardButton(text="🔗 Рефералы", callback_data="ref"),
          InlineKeyboardButton(text="ℹ️ Помощь", callback_data="help")],
+        [InlineKeyboardButton(text="📜 Правила", callback_data="terms_show"),
+         InlineKeyboardButton(text="🔒 Конфиденциальность", callback_data="privacy_show")],
     ])
 
 
@@ -346,6 +431,102 @@ def parse_topup_invoice(payload):
     return stars if stars in STAR_PACKAGES else None
 
 
+
+
+async def has_current_consent(user_id):
+    async with db_connect() as db:
+        row = await (await db.execute(
+            "SELECT 1 FROM user_consents WHERE user_id=? AND terms_version=? AND privacy_version=?",
+            (user_id, TERMS_VERSION, PRIVACY_VERSION)
+        )).fetchone()
+    return bool(row)
+
+
+def consent_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📜 Прочитать правила", callback_data="terms_show")],
+        [InlineKeyboardButton(text="🔒 Прочитать политику", callback_data="privacy_show")],
+        [InlineKeyboardButton(text="✅ Принимаю оба документа", callback_data="consent_accept")],
+        [InlineKeyboardButton(text="❌ Не принимаю", callback_data="consent_decline")],
+    ])
+
+
+def consent_screen_text():
+    return ("✨ <b>ДОБРО ПОЖАЛОВАТЬ В BOOSTORA</b>\n\n"
+            "Перед использованием сервиса ознакомься с правилами и политикой конфиденциальности. "
+            "Основные функции откроются после явного согласия.\n\n"
+            f"Версии документов: {TERMS_VERSION} / {PRIVACY_VERSION}")
+
+
+@dp.callback_query(F.data == "terms_show")
+async def terms_show_handler(callback: CallbackQuery):
+    await safe_edit(callback.message, TERMS_TEXT, InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔒 Политика конфиденциальности", callback_data="privacy_show")],
+        [InlineKeyboardButton(text="⬅️ К согласию", callback_data="consent_back")],
+    ]))
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "privacy_show")
+async def privacy_show_handler(callback: CallbackQuery):
+    await safe_edit(callback.message, PRIVACY_TEXT, InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📜 Правила", callback_data="terms_show")],
+        [InlineKeyboardButton(text="📨 Запрос по персональным данным", callback_data="privacy_request")],
+        [InlineKeyboardButton(text="⬅️ К согласию", callback_data="consent_back")],
+    ]))
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "consent_back")
+async def consent_back_handler(callback: CallbackQuery):
+    await safe_edit(callback.message, consent_screen_text(), consent_keyboard())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "consent_accept")
+async def consent_accept_handler(callback: CallbackQuery):
+    async with db_connect() as db:
+        await db.execute("""INSERT INTO user_consents(user_id,terms_version,privacy_version,accepted_at)
+            VALUES(?,?,?,CURRENT_TIMESTAMP)
+            ON CONFLICT(user_id) DO UPDATE SET terms_version=excluded.terms_version,
+            privacy_version=excluded.privacy_version, accepted_at=CURRENT_TIMESTAMP""",
+            (callback.from_user.id, TERMS_VERSION, PRIVACY_VERSION))
+        await db.commit()
+    await safe_edit(callback.message,
+        "✅ <b>Согласие сохранено.</b>\nТеперь доступны все разделы BOOSTORA.", main_keyboard())
+    await callback.answer("Добро пожаловать!")
+
+
+@dp.callback_query(F.data == "consent_decline")
+async def consent_decline_handler(callback: CallbackQuery):
+    await safe_edit(callback.message,
+        "Без согласия использовать основные функции BOOSTORA нельзя. "
+        "Ты можешь вернуться и ознакомиться с документами позже.",
+        InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📜 Правила", callback_data="terms_show")],
+            [InlineKeyboardButton(text="🔒 Политика", callback_data="privacy_show")],
+        ]))
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "privacy_request")
+async def privacy_request_handler(callback: CallbackQuery, bot: Bot):
+    if not ADMIN_ID:
+        await callback.answer("Канал обработки запросов не настроен. Обратись к владельцу бота.", show_alert=True)
+        return
+    try:
+        await bot.send_message(ADMIN_ID,
+            "📨 <b>Запрос по персональным данным BOOSTORA</b>\n"
+            f"Telegram ID: <code>{callback.from_user.id}</code>\n"
+            f"Username: @{html.escape(callback.from_user.username or 'не указан')}\n"
+            "Пользователь открыл форму обращения из политики конфиденциальности. "
+            "Свяжись с ним в Telegram и уточни запрос.", parse_mode="HTML")
+        await callback.answer("Запрос передан владельцу. Напиши ему в Telegram, уточнив требование.", show_alert=True)
+    except Exception:
+        log.exception("Failed to forward privacy request")
+        await callback.answer("Не удалось передать запрос. Попробуй позже.", show_alert=True)
+
+
 @dp.message(CommandStart())
 async def start_handler(message: Message):
     referrer = None
@@ -360,6 +541,9 @@ async def start_handler(message: Message):
                         message.from_user.first_name, referrer)
     if await is_banned(message.from_user.id):
         await message.answer("⛔ Доступ к BOOSTORA ограничен.")
+        return
+    if not await has_current_consent(message.from_user.id):
+        await message.answer(consent_screen_text(), reply_markup=consent_keyboard(), parse_mode="HTML")
         return
     await message.answer(
         "✨ <b>BOOSTORA</b>\nПлатформа заданий и вознаграждений.\n\n"
