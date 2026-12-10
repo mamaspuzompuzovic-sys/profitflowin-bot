@@ -62,6 +62,7 @@ def test_daily_reward_can_only_be_claimed_once(database):
     async def scenario():
         async with main.db_connect() as db:
             await db.execute("INSERT INTO users (user_id, balance) VALUES (1, 0)")
+            await db.commit()
             await db.execute("BEGIN IMMEDIATE")
             await db.execute(
                 "INSERT INTO daily_rewards (user_id, reward_date, amount) VALUES (1, '2026-12-10', 500)"
@@ -139,6 +140,7 @@ def test_referral_reward_is_unique_per_invited_user(database):
     async def scenario():
         async with main.db_connect() as db:
             await db.execute("INSERT INTO users (user_id) VALUES (10), (20)")
+            await db.commit()
             await db.execute("BEGIN IMMEDIATE")
             await db.execute(
                 "INSERT OR IGNORE INTO referral_rewards (referred_user_id, referrer_id, amount) VALUES (20, 10, 5000)"
