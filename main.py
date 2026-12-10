@@ -159,6 +159,22 @@ async def init_db():
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS withdrawal_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                amount INTEGER NOT NULL CHECK(amount > 0),
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(status IN ('pending', 'cancelled', 'rejected', 'paid')),
+                provider_reference TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_withdrawals_status
+            ON withdrawal_requests(status, id DESC)
+        """)
         await db.execute("CREATE INDEX IF NOT EXISTS idx_ledger_user ON ledger(user_id, id DESC)")
         await db.commit()
 
@@ -194,6 +210,78 @@ async def get_user(user_id):
             "SELECT * FROM users WHERE user_id=?", (user_id,)
         )
         return await cursor.fetchone()
+
+
+async def create_withdrawal_request(user_id, amount):
+    """Reserve BOOST for a pending withdrawal request; no external payout is sent."""
+    if amount < 1:
+        return "invalid", None
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute(
+            "SELECT balance, banned FROM users WHERE user_id=?", (user_id,)
+        )
+        user = await cursor.fetchone()
+        if not user or user["banned"]:
+            await db.rollback()
+            return "unavailable", None
+        if user["balance"] < amount:
+            await db.rollback()
+            return "insufficient", None
+        cursor = await db.execute("""
+            UPDATE users SET balance=balance-?
+            WHERE user_id=? AND balance>=? AND banned=0
+        """, (amount, user_id, amount))
+        if cursor.rowcount != 1:
+            await db.rollback()
+            return "insufficient", None
+        cursor = await db.execute("""
+            INSERT INTO withdrawal_requests (user_id, amount)
+            VALUES (?, ?)
+        """, (user_id, amount))
+        request_id = cursor.lastrowid
+        await db.execute("""
+            INSERT INTO ledger (user_id, amount, reason, reference)
+            VALUES (?, ?, 'withdrawal_hold', ?)
+        """, (user_id, -amount, f"withdrawal:{request_id}"))
+        await db.commit()
+        return "created", request_id
+
+
+async def cancel_withdrawal_request(user_id, request_id):
+    """Cancel only the owner's pending request and release its reserved BOOST."""
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute("""
+            SELECT amount FROM withdrawal_requests
+            WHERE id=? AND user_id=? AND status='pending'
+        """, (request_id, user_id))
+        request = await cursor.fetchone()
+        if not request:
+            await db.rollback()
+            return "not_pending", 0
+        cursor = await db.execute("""
+            UPDATE withdrawal_requests
+            SET status='cancelled', updated_at=CURRENT_TIMESTAMP
+            WHERE id=? AND user_id=? AND status='pending'
+        """, (request_id, user_id))
+        if cursor.rowcount != 1:
+            await db.rollback()
+            return "not_pending", 0
+        amount = request["amount"]
+        cursor = await db.execute(
+            "UPDATE users SET balance=balance+? WHERE user_id=?",
+            (amount, user_id)
+        )
+        if cursor.rowcount != 1:
+            await db.rollback()
+            return "user_missing", 0
+        await db.execute("""
+            INSERT INTO ledger (user_id, amount, reason, reference)
+            VALUES (?, ?, 'withdrawal_release', ?)
+        """, (user_id, amount, f"withdrawal:{request_id}"))
+        await db.commit()
+        return "cancelled", amount
 
 
 async def cancel_task(user_id, task_id):
@@ -1215,6 +1303,80 @@ async def promo_handler(message: Message):
 
 
 
+@dp.message(Command("withdraw"))
+async def withdraw_handler(message: Message):
+    if await is_banned(message.from_user.id):
+        await message.answer("⛔ Доступ ограничен.")
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer(
+            "Формат: /withdraw СУММА\n"
+            "Заявка резервирует BOOST до отмены или обработки. "
+            "Это пока не отправка денег."
+        )
+        return
+    amount = int(parts[1])
+    if amount < 1 or amount > 100_000_000:
+        await message.answer("Сумма должна быть от 1 до 100 000 000 BOOST.")
+        return
+    status, request_id = await create_withdrawal_request(message.from_user.id, amount)
+    if status == "created":
+        await message.answer(
+            f"📨 Заявка #{request_id} создана на <b>{amount:,} BOOST</b>.\n"
+            "Средства временно зарезервированы. Денежная выплата не отправлена: "
+            "платёжный провайдер ещё не подключён. Отменить заявку: "
+            f"/cancel_withdraw {request_id}",
+            parse_mode="HTML"
+        )
+    elif status == "insufficient":
+        await message.answer("Недостаточно доступных BOOST на балансе.")
+    else:
+        await message.answer("Не удалось создать заявку.")
+
+
+@dp.message(Command("cancel_withdraw"))
+async def cancel_withdraw_handler(message: Message):
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer("Формат: /cancel_withdraw ID")
+        return
+    status, amount = await cancel_withdrawal_request(
+        message.from_user.id, int(parts[1])
+    )
+    if status == "cancelled":
+        await message.answer(
+            f"Заявка отменена. Возвращено {amount:,} BOOST на баланс."
+        )
+    else:
+        await message.answer("Активная заявка не найдена или уже обработана.")
+
+
+@dp.message(Command("withdrawals"))
+async def withdrawals_handler(message: Message):
+    if not ADMIN_ID or message.from_user.id != ADMIN_ID:
+        await message.answer("⛔ Команда доступна только администратору.")
+        return
+    async with db_connect() as db:
+        cursor = await db.execute("""
+            SELECT id, user_id, amount, created_at
+            FROM withdrawal_requests WHERE status='pending'
+            ORDER BY id ASC LIMIT 30
+        """)
+        rows = await cursor.fetchall()
+    if not rows:
+        await message.answer("Ожидающих заявок на вывод нет.")
+        return
+    lines = ["📤 <b>Заявки на вывод BOOST</b>"]
+    for row in rows:
+        lines.append(
+            f"#{row['id']} — пользователь <code>{row['user_id']}</code> — "
+            f"{row['amount']:,} BOOST — {escape(row['created_at'])}"
+        )
+    lines.append("\nДеньги автоматически не отправляются. Провайдер ещё не подключён.")
+    await message.answer("\n".join(lines), parse_mode="HTML")
+
+
 @dp.message(Command("myid"))
 async def myid_handler(message: Message):
     await message.answer(
@@ -1248,7 +1410,7 @@ async def admin_handler(message: Message):
         f"⏳ На проверке: {pending_count}\n"
         f"💎 Балансы: {balance_sum:,} BOOST\n"
         f"⭐ Платежей Stars: {payments_count}\n\n"
-        "Создать промокод: <code>/makepromo CODE AMOUNT USES</code>",
+        "Создать промокод: <code>/makepromo CODE AMOUNT USES</code>\\nЗаявки на вывод: <code>/withdrawals</code>",
         parse_mode="HTML"
     )
 
