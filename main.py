@@ -5,6 +5,9 @@ import math
 import os
 import re
 import shutil
+import sqlite3
+import tempfile
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -14,7 +17,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
-    LabeledPrice, PreCheckoutQuery,
+    LabeledPrice, PreCheckoutQuery, FSInputFile,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -596,6 +599,45 @@ async def help_handler(callback: CallbackQuery):
 @dp.message(Command("id", "myid"))
 async def id_handler(message: Message):
     await message.answer(f"Твой Telegram ID: <code>{message.from_user.id}</code>", parse_mode="HTML")
+
+
+def create_sqlite_backup(source_path, backup_path):
+    """Create a consistent SQLite snapshot, including committed WAL data."""
+    with sqlite3.connect(source_path, timeout=30) as source:
+        with sqlite3.connect(backup_path) as destination:
+            source.backup(destination)
+
+
+@dp.message(Command("backup"))
+async def backup_handler(message: Message, bot: Bot):
+    if not is_admin(message.from_user.id):
+        await message.answer("⛔ Команда доступна только администратору.")
+        return
+    if not Path(DB_PATH).is_file():
+        await message.answer("⚠️ Файл базы данных не найден.")
+        return
+
+    backup_path = None
+    try:
+        fd, backup_path = tempfile.mkstemp(prefix="boostora_backup_", suffix=".sqlite3")
+        os.close(fd)
+        await asyncio.to_thread(create_sqlite_backup, DB_PATH, backup_path)
+        filename = f"BOOSTORA_backup_{time.strftime('%Y%m%d_%H%M%S')}.sqlite3"
+        await bot.send_document(
+            chat_id=ADMIN_ID,
+            document=FSInputFile(backup_path, filename=filename),
+            caption="🗄 Резервная копия базы BOOSTORA. Храни файл в безопасном месте."
+        )
+        await message.answer("✅ Резервная копия отправлена тебе в личные сообщения.")
+    except Exception:
+        log.exception("Database backup failed")
+        await message.answer("❌ Не удалось создать или отправить резервную копию.")
+    finally:
+        if backup_path and os.path.exists(backup_path):
+            try:
+                os.remove(backup_path)
+            except OSError:
+                log.warning("Could not remove temporary backup file")
 
 
 @dp.message(Command("admin"))
