@@ -25,7 +25,7 @@ from aiogram.dispatcher.middlewares.base import BaseMiddleware
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
-    Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
+    Message, CallbackQuery, ChatMemberUpdated, InlineKeyboardMarkup, InlineKeyboardButton,
     LabeledPrice, PreCheckoutQuery, FSInputFile, BufferedInputFile,
     ReplyKeyboardMarkup, KeyboardButton, MessageReactionUpdated,
 )
@@ -65,9 +65,14 @@ REFERRAL_WEEKLY_REWARDS = (10_000, 5_000, 2_500)
 PARTNER_COHORT_SIZE = 5
 PARTNER_COMMISSION_RATE = 0.05
 PARTNER_PERIOD_DAYS = 30
-TERMS_VERSION = "2026-12-10-v2"
-PRIVACY_VERSION = "2026-12-10-v2"
+TERMS_VERSION = "2026-12-10-v3"
+PRIVACY_VERSION = "2026-12-10-v3"
 NEWS_CHANNEL_ID = os.getenv("NEWS_CHANNEL_ID", "@BOOSTORANEWS").strip()
+NEWS_GROUP_LINK = "https://t.me/+I4jfuyhei6g4YWZh"
+REQUIRED_GROUP_ID = int(os.getenv("REQUIRED_GROUP_ID", "0") or 0)
+_required_channel_numeric_id = None
+_required_group_numeric_id = REQUIRED_GROUP_ID or None
+_membership_prompt_at = {}
 NEWS_TIMEZONE = timezone(timedelta(hours=4))
 NEWS_INTERVAL_HOURS = 3
 NEWS_ANCHOR_HOUR = 10
@@ -102,16 +107,19 @@ BOOSTORA — платформа заданий, продвижения кана�
 <b>6. Управление заданиями и споры</b>
 Владелец может приостанавливать и возобновлять доступные задания, отменять их и получать обратно неиспользованный резерв. Повторный запуск завершённого или отменённого задания создаёт новое задание с новым расчётом стоимости. При споре администрация может запросить подтверждения и проверить историю операций.
 
-<b>7. Продвижение каналов</b>
-Для автоматической проверки подписок владелец канала обязан добавить BOOSTORA администратором с необходимыми правами. Не снимайте права бота во время активной кампании. Запрещены фиктивные каналы, подмена ссылок и вводящие в заблуждение кампании.
+<b>7. Подписка на официальные ресурсы BOOSTORA</b>
+Для доступа к функциям BOOSTORA необходимо состоять в официальном канале новостей @BOOSTORANEWS и его группе обсуждения. После принятия правил бот проверяет обе подписки. Проверка повторяется во время использования сервиса. При выходе из канала или группы доступ к функциям приостанавливается до повторной подписки. Для восстановления доступа нажмите «Проверить подписку».
 
-<b>8. Безопасность и блокировки</b>
+<b>8. Продвижение каналов</b>
+Для автоматической проверки подписок в создаваемых кампаниях владелец канала обязан добавить BOOSTORA администратором с необходимыми правами. Не снимайте права бота во время активной кампании. Запрещены фиктивные каналы, подмена ссылок и вводящие в заблуждение кампании.
+
+<b>9. Безопасность и блокировки</b>
 За серьёзное подтверждённое мошенничество, взлом, кражу средств, подделку платежей или систематические злоупотребления доступ может быть автоматически заблокирован. При неоднозначной ситуации проводится дополнительная проверка. Заблокированный пользователь может подать апелляцию командой /appeal. Администрация вправе ограничивать функции и удалять опасный контент.
 
-<b>9. Поддержка и изменения</b>
+<b>10. Поддержка и изменения</b>
 Обращения принимаются через раздел «Помощь». Ориентировочное время ответа — до 3 часов; при высокой нагрузке оно может увеличиться. Правила могут обновляться, а при существенных изменениях сервис запросит повторное согласие.
 
-<b>10. Ответственность</b>
+<b>11. Ответственность</b>
 Пользователь отвечает за законность контента, достоверность сведений и соблюдение правил Telegram и применимого законодательства. Использование сервиса для незаконных действий запрещено."""
 
 PRIVACY_TEXT = """🔒 <b>ПОЛИТИКА КОНФИДЕНЦИАЛЬНОСТИ BOOSTORA</b>
@@ -123,10 +131,10 @@ PRIVACY_TEXT = """🔒 <b>ПОЛИТИКА КОНФИДЕНЦИАЛЬНОСТИ 
 Также доступен раздел «Помощь» в Telegram-боте.
 
 <b>2. Какие данные обрабатываются</b>
-В зависимости от использования сервиса могут обрабатываться Telegram ID, username и имя; дата регистрации и реферальная связь; баланс BOOST; задания, ссылки, параметры, статусы и заявки; присланные подтверждения; данные публичных каналов и кампаний; история начислений и списаний; сведения о платежах Telegram Stars и возвратах; обращения в поддержку; события безопасности, блокировки и апелляции; версия и время принятия документов.
+В зависимости от использования сервиса могут обрабатываться Telegram ID, username и имя; дата регистрации и реферальная связь; статус подписки на официальный канал BOOSTORA и группу обсуждения; баланс BOOST; задания, ссылки, параметры, статусы и заявки; присланные подтверждения; данные публичных каналов и кампаний; история начислений и списаний; сведения о платежах Telegram Stars и возвратах; обращения в поддержку; события безопасности, блокировки и апелляции; версия и время принятия документов.
 
 <b>3. Цели обработки</b>
-Данные используются для регистрации и работы аккаунта, выполнения заданий, расчёта BOOST, обработки платежей и возвратов, поддержки, разрешения споров, предотвращения мошенничества, обеспечения безопасности и исполнения применимых требований закона.
+Данные используются для регистрации и работы аккаунта, проверки обязательного доступа к официальному каналу и группе BOOSTORA, выполнения заданий, расчёта BOOST, обработки платежей и возвратов, поддержки, разрешения споров, предотвращения мошенничества, обеспечения безопасности и исполнения применимых требований закона. Статус подписки проверяется через Telegram и может обновляться при действиях пользователя или при получении Telegram-события об изменении членства.
 
 <b>4. Передача и инфраструктура</b>
 Бот работает через Telegram; платежи Stars обрабатываются инфраструктурой Telegram. Для размещения приложения используется Railway. Эти поставщики могут обрабатывать технические данные в объёме, необходимом для услуг, согласно собственным условиям и политикам. Данные не продаются рекламодателям. Администратор получает доступ к сведениям, необходимым для управления сервисом, рассмотрения обращений и обеспечения безопасности.
@@ -245,7 +253,117 @@ class SecurityMiddleware(BaseMiddleware):
                 if not consent:
                     await event.answer("Сначала прими правила и политику.", show_alert=True)
                     return None
+        if not is_admin(user.id):
+            async with db_connect() as db:
+                consent_row = await (await db.execute(
+                    "SELECT terms_version,privacy_version FROM user_consents WHERE user_id=?",
+                    (user.id,)
+                )).fetchone()
+            accepted = bool(consent_row and consent_row["terms_version"] == TERMS_VERSION
+                            and consent_row["privacy_version"] == PRIVACY_VERSION)
+            onboarding_cb = isinstance(event, CallbackQuery) and event.data in {
+                "terms_show", "privacy_show", "consent_accept", "consent_decline",
+                "consent_back", "privacy_request", "help", "help_telegram",
+                "help_email", "help_cancel", "help_reply", "membership_check"
+            }
+            start_msg = isinstance(event, Message) and (event.text or "").strip().lower().startswith("/start")
+            if accepted and not onboarding_cb and not start_msg:
+                if not await enforce_membership(event, user.id):
+                    return None
         return await handler(event, data)
+
+
+async def resolve_required_chats(bot: Bot):
+    global _required_channel_numeric_id, _required_group_numeric_id
+    try:
+        channel = await bot.get_chat(NEWS_CHANNEL_ID)
+        _required_channel_numeric_id = channel.id
+        if not _required_group_numeric_id:
+            _required_group_numeric_id = getattr(channel, "linked_chat_id", None)
+        if not _required_group_numeric_id:
+            log.error("Membership gate: linked group unavailable; configure REQUIRED_GROUP_ID")
+        else:
+            log.info("Membership gate configured: channel=%s group=%s",
+                     _required_channel_numeric_id, _required_group_numeric_id)
+    except Exception:
+        log.exception("Could not resolve required BOOSTORA chats")
+
+
+async def user_has_required_memberships(bot: Bot, user_id: int):
+    if is_admin(user_id):
+        return True, "ok"
+    if not _required_channel_numeric_id or not _required_group_numeric_id:
+        await resolve_required_chats(bot)
+    if not _required_channel_numeric_id or not _required_group_numeric_id:
+        return False, "configuration"
+    for chat_id, label in ((_required_channel_numeric_id, "channel"),
+                           (_required_group_numeric_id, "group")):
+        try:
+            member = await bot.get_chat_member(chat_id, user_id)
+            status = getattr(member, "status", "")
+            present = status in ("creator", "administrator", "member")
+            if status == "restricted":
+                present = bool(getattr(member, "is_member", False))
+            if not present:
+                return False, label
+        except (TelegramBadRequest, TelegramForbiddenError):
+            return False, label
+        except Exception:
+            log.exception("Membership check failed for user=%s chat=%s", user_id, label)
+            return False, "temporary"
+    return True, "ok"
+
+
+def subscription_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📢 Подписаться на канал", url="https://t.me/BOOSTORANEWS")],
+        [InlineKeyboardButton(text="👥 Вступить в группу", url=NEWS_GROUP_LINK)],
+        [InlineKeyboardButton(text="🔄 Проверить подписку", callback_data="membership_check")],
+    ])
+
+
+async def send_subscription_gate(bot: Bot, user_id: int, reason="required"):
+    now = time.monotonic()
+    if now - _membership_prompt_at.get(user_id, 0) < 20:
+        return
+    _membership_prompt_at[user_id] = now
+    if reason == "configuration":
+        body = "⚠️ <b>Проверка подписки пока не настроена.</b> Владелец должен добавить бота администратором группы обсуждения."
+    elif reason == "temporary":
+        body = "⚠️ Не удалось проверить подписку через Telegram. Нажми «Проверить подписку» ещё раз."
+    else:
+        body = ("🔒 <b>Для использования BOOSTORA подпишись на оба ресурса:</b>\n\n"
+                "1. Канал <b>BOOSTORA News</b>\n2. Группа обсуждения <b>BOOSTORA</b>\n\n"
+                "После вступления нажми «Проверить подписку». До успешной проверки функции бота закрыты.")
+    await bot.send_message(user_id, body, parse_mode="HTML", reply_markup=subscription_keyboard())
+
+
+async def enforce_membership(event, user_id):
+    ok, reason = await user_has_required_memberships(event.bot, user_id)
+    if ok:
+        _membership_prompt_at.pop(user_id, None)
+        return True
+    if isinstance(event, CallbackQuery):
+        await event.answer("Сначала подпишись на канал и вступи в группу BOOSTORA.", show_alert=True)
+    await send_subscription_gate(event.bot, user_id, reason)
+    return False
+
+
+@dp.chat_member()
+async def required_membership_changed(update: ChatMemberUpdated, bot: Bot):
+    if not _required_channel_numeric_id or not _required_group_numeric_id:
+        await resolve_required_chats(bot)
+    if update.chat.id not in (_required_channel_numeric_id, _required_group_numeric_id):
+        return
+    old, new_member = update.old_chat_member, update.new_chat_member
+    old_status, new_status = getattr(old, "status", ""), getattr(new_member, "status", "")
+    was_in = old_status in ("creator", "administrator", "member") or (
+        old_status == "restricted" and bool(getattr(old, "is_member", False)))
+    is_in = new_status in ("creator", "administrator", "member") or (
+        new_status == "restricted" and bool(getattr(new_member, "is_member", False)))
+    if was_in and not is_in and not is_admin(update.from_user.id):
+        _membership_prompt_at.pop(update.from_user.id, None)
+        await send_subscription_gate(bot, update.from_user.id)
 
 
 dp.message.outer_middleware(SecurityMiddleware())
@@ -983,10 +1101,11 @@ def parse_vip_invoice(payload):
 async def has_current_consent(user_id):
     async with db_connect() as db:
         row = await (await db.execute(
-            "SELECT 1 FROM user_consents WHERE user_id=?",
+            "SELECT terms_version,privacy_version FROM user_consents WHERE user_id=?",
             (user_id,)
         )).fetchone()
-    return bool(row)
+    return bool(row and row["terms_version"] == TERMS_VERSION
+                and row["privacy_version"] == PRIVACY_VERSION)
 
 
 def consent_keyboard():
@@ -1059,9 +1178,13 @@ async def consent_accept_handler(callback: CallbackQuery, bot: Bot):
         bonus_parts.append(f"🚀 Акция «Стартовый BOOST»: <b>+{growth['campaign_reward']:,} BOOST</b>.")
     bonus_note = ("\n\n" + "\n".join(bonus_parts)) if bonus_parts else ""
     await safe_edit(callback.message,
-        "✅ <b>Согласие сохранено.</b>\nТеперь доступны все разделы BOOSTORA." + bonus_note, main_keyboard())
-    await callback.message.answer("⌨️ Главное меню BOOSTORA", reply_markup=main_reply_keyboard())
-    await callback.answer("Добро пожаловать!")
+        "✅ <b>Правила и политика приняты.</b>" + bonus_note +
+        "\n\nТеперь подпишись на канал BOOSTORA News и вступи в группу обсуждения.",
+        subscription_keyboard())
+    await callback.message.answer(
+        "🔒 <b>После подписки на оба ресурса нажми «Проверить подписку».</b>",
+        parse_mode="HTML", reply_markup=subscription_keyboard())
+    await callback.answer("Согласие сохранено!")
 
 
 @dp.callback_query(F.data == "consent_decline")
@@ -1139,6 +1262,10 @@ async def start_handler(message: Message):
         await message.answer(consent_screen_text() + campaign_note + welcome_note,
                              reply_markup=consent_keyboard(), parse_mode="HTML")
         return
+    membership_ok, membership_reason = await user_has_required_memberships(message.bot, message.from_user.id)
+    if not membership_ok:
+        await send_subscription_gate(message.bot, message.from_user.id, membership_reason)
+        return
     if is_admin(message.from_user.id):
         await message.answer("🛡 <b>Панель владельца BOOSTORA</b>\nИспользуй кнопки меню ниже.", reply_markup=admin_reply_keyboard(), parse_mode="HTML")
     await message.answer(
@@ -1171,6 +1298,21 @@ async def daily_reward_action(user_id):
             await db.execute("INSERT OR IGNORE INTO user_achievements(user_id,achievement) VALUES(?, 'streak_7')",(user_id,))
         await db.commit()
         return "ok",reward,streak
+
+
+@dp.callback_query(F.data == "membership_check")
+async def membership_check_handler(callback: CallbackQuery):
+    ok, reason = await user_has_required_memberships(callback.bot, callback.from_user.id)
+    if not ok:
+        await callback.answer("Подписка пока не найдена. Подпишись на канал и вступи в группу.", show_alert=True)
+        await send_subscription_gate(callback.bot, callback.from_user.id, reason)
+        return
+    _membership_prompt_at.pop(callback.from_user.id, None)
+    await callback.answer("Подписка подтверждена!")
+    await callback.message.answer(
+        "🎉 <b>Подписка подтверждена! Теперь тебе доступен BOOSTORA.</b>",
+        parse_mode="HTML",
+        reply_markup=(admin_reply_keyboard() if is_admin(callback.from_user.id) else main_reply_keyboard()))
 
 
 @dp.callback_query(F.data == "daily")
@@ -4976,6 +5118,7 @@ async def main():
         raise RuntimeError("BOT_TOKEN is not set in Railway Variables.")
     await init_db()
     bot = Bot(token=BOT_TOKEN)
+    await resolve_required_chats(bot)
     reminder_task = asyncio.create_task(vip_reminder_loop(bot))
     referral_task = asyncio.create_task(referral_weekly_reward_loop(bot))
     news_task = asyncio.create_task(news_publisher_loop(bot))
