@@ -1031,6 +1031,16 @@ async def task_wizard_text_input(message: Message, bot: Bot):
         if not re.fullmatch(r"https?://\S+", link) or len(link) > 500:
             await message.answer("Отправь корректную ссылку, начинающуюся с http:// или https://.")
             return
+        if draft["kind"] == "subscription":
+            try:
+                await resolve_public_channel(bot, link)
+            except (ValueError, PermissionError) as exc:
+                await message.answer("❌ " + str(exc) + "\nПроверь ссылку, добавь BOOSTORA администратором канала и отправь ссылку повторно.")
+                return
+            except Exception:
+                log.exception("Could not validate subscription task channel")
+                await message.answer("❌ Не удалось проверить канал. Убедись, что он публичный и BOOSTORA добавлен администратором.")
+                return
         async with db_connect() as db:
             await db.execute("UPDATE task_drafts SET link=?,stage='reward' WHERE user_id=?",
                              (link, message.from_user.id))
@@ -1210,6 +1220,16 @@ async def create_task_handler(message: Message):
     if not re.fullmatch(r"https?://\S+", link) or len(link) > 500:
         await message.answer("Укажи корректную ссылку http:// или https://.")
         return
+    if kind == "subscription":
+        try:
+            await resolve_public_channel(message.bot, link)
+        except (ValueError, PermissionError) as exc:
+            await message.answer("❌ " + str(exc))
+            return
+        except Exception:
+            log.exception("Could not validate subscription task channel")
+            await message.answer("❌ Не удалось проверить канал. Убедись, что он публичный и BOOSTORA добавлен администратором.")
+            return
     if not reward_text.isdigit() or not quantity_text.isdigit():
         await message.answer("Награда и количество должны быть целыми числами.")
         return
@@ -1264,6 +1284,19 @@ async def create_task_handler(message: Message):
         parse_mode="HTML")
 
 
+async def resolve_public_channel(bot: Bot, link: str):
+    """Resolve a public t.me channel and ensure BOOSTORA can verify its members."""
+    match = re.fullmatch(r"https?://(?:www\.)?t\.me/([A-Za-z0-9_]{5,})(?:/\d+)?/?", link.strip())
+    if not match:
+        raise ValueError("Для задания-подписки нужна публичная ссылка https://t.me/channel.")
+    chat = await bot.get_chat("@" + match.group(1))
+    me = await bot.get_me()
+    bot_member = await bot.get_chat_member(chat.id, me.id)
+    if bot_member.status != "administrator":
+        raise PermissionError("Добавь BOOSTORA администратором канала, чтобы проверка подписки работала автоматически.")
+    return chat
+
+
 @dp.callback_query(F.data == "tasks")
 async def tasks_handler(callback: CallbackQuery):
     async with db_connect() as db:
@@ -1275,18 +1308,54 @@ async def tasks_handler(callback: CallbackQuery):
         await safe_edit(callback.message, "📋 Сейчас активных заданий нет.", main_keyboard())
         await callback.answer()
         return
-    await callback.answer()
-    await safe_edit(callback.message, "📋 <b>АКТИВНЫЕ ЗАДАНИЯ</b>\nНиже — последние доступные задания.", back_keyboard())
+    rows = []
     for task in tasks:
-        kb = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="Выполнить", callback_data=f"claim_{task['id']}")
-        ]])
-        await callback.message.answer(
-            f"📌 <b>Задание #{task['id']}</b>\nТип: {html.escape(task['kind'])}\n"
-            f"Награда: <b>{task['reward']:,} BOOST</b>\n"
-            f"Свободно: {max(0, task['quantity']-task['completed']-task['pending'])}\n"
-            f"Ссылка: {html.escape(task['link'])}",
-            reply_markup=kb, parse_mode="HTML")
+        free = max(0, task["quantity"] - task["completed"] - task["pending"])
+        if free:
+            kind = "👍" if task["kind"] == "reaction" else "➕"
+            rows.append([InlineKeyboardButton(
+                text=f"#{task['id']} {kind} · {task['reward']:,} BOOST · мест {free}",
+                callback_data=f"task_open_{task['id']}")])
+    rows.append([InlineKeyboardButton(text="⬅️ Главное меню", callback_data="home")])
+    await safe_edit(
+        callback.message,
+        "📋 <b>АКТИВНЫЕ ЗАДАНИЯ</b>\n\n"
+        "Выбери задание — подробности и дальнейшие действия появятся здесь.",
+        InlineKeyboardMarkup(inline_keyboard=rows))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("task_open_"))
+async def task_open_handler(callback: CallbackQuery):
+    try:
+        task_id = int(callback.data.rsplit("_", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректное задание.", show_alert=True)
+        return
+    async with db_connect() as db:
+        task = await (await db.execute("""SELECT * FROM tasks
+            WHERE id=? AND status='active' AND completed<quantity""", (task_id,))).fetchone()
+        pending = await (await db.execute(
+            "SELECT COUNT(*) AS n FROM claims WHERE task_id=? AND status IN ('claimed','submitted')",
+            (task_id,))).fetchone()
+    if not task or task["owner_id"] == callback.from_user.id or task["quantity"] - task["completed"] - pending["n"] <= 0:
+        await callback.answer("Задание больше недоступно.", show_alert=True)
+        return
+    kind_text = "👍 Поставить реакцию" if task["kind"] == "reaction" else "➕ Подписаться на канал"
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="▶️ Взять задание", callback_data=f"claim_{task_id}")],
+        [InlineKeyboardButton(text="🔗 Открыть публикацию", url=task["link"])],
+        [InlineKeyboardButton(text="⬅️ К списку заданий", callback_data="tasks")]
+    ])
+    await safe_edit(
+        callback.message,
+        f"📌 <b>ЗАДАНИЕ #{task_id}</b>\n\n"
+        f"Действие: <b>{kind_text}</b>\n"
+        f"Награда: <b>{task['reward']:,} BOOST</b>\n"
+        f"Свободно: {task['quantity'] - task['completed'] - pending['n']}\n\n"
+        "Нажми «Взять задание», затем следуй инструкции.",
+        kb)
+    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("claim_"))
@@ -1316,62 +1385,184 @@ async def claim_handler(callback: CallbackQuery):
             await callback.answer("Свободных мест больше нет.", show_alert=True)
             return
         try:
-            await db.execute("INSERT INTO claims(task_id, worker_id) VALUES (?, ?)",
-                             (task_id, user_id))
+            await db.execute("INSERT INTO claims(task_id, worker_id) VALUES (?, ?)", (task_id, user_id))
         except aiosqlite.IntegrityError:
             await db.rollback()
             await callback.answer("Ты уже участвовал в этом задании.", show_alert=True)
             return
         await db.commit()
-    await callback.message.answer(
-        f"Ты взял задание #{task_id}.\nСсылка: {html.escape(task['link'])}\n\n"
-        f"После выполнения отправь:\n<code>/proof {task_id} описание_или_ссылка</code>",
-        parse_mode="HTML")
+    if task["kind"] == "subscription":
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📢 Открыть канал", url=task["link"])],
+            [InlineKeyboardButton(text="✅ Проверить подписку", callback_data=f"task_sub_verify_{task_id}")],
+            [InlineKeyboardButton(text="✖️ Отказаться", callback_data=f"task_claim_cancel_{task_id}")]
+        ])
+        await safe_edit(
+            callback.message,
+            f"➕ <b>ЗАДАНИЕ #{task_id} · ПОДПИСКА</b>\n\n"
+            "1. Открой канал и подпишись.\n"
+            "2. Вернись сюда.\n"
+            "3. Нажми «Проверить подписку».\n\n"
+            "BOOSTORA проверит подписку через Telegram автоматически. Скриншот не нужен.",
+            kb)
+    else:
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔗 Открыть публикацию", url=task["link"])],
+            [InlineKeyboardButton(text="✖️ Отказаться", callback_data=f"task_claim_cancel_{task_id}")]
+        ])
+        await safe_edit(
+            callback.message,
+            f"👍 <b>ЗАДАНИЕ #{task_id} · РЕАКЦИЯ</b>\n\n"
+            "1. Открой публикацию.\n"
+            "2. Поставь указанную реакцию.\n"
+            "3. Вернись в этот чат и отправь <b>скриншот как фото</b>.\n\n"
+            f"Если заданий несколько, добавь в подпись к фото номер <code>#{task_id}</code>. "
+            "Доказательство поступит владельцу задания на проверку.",
+            kb)
     await callback.answer("Задание принято!")
 
 
-@dp.message(Command("proof"))
-async def proof_handler(message: Message, bot: Bot):
-    if await is_banned(message.from_user.id):
-        await message.answer("⛔ Доступ ограничен.")
-        return
-    parts = (message.text or "").split(maxsplit=2)
-    if len(parts) < 3 or not parts[1].isdigit():
-        await message.answer("Формат: /proof ID описание или ссылка на доказательство")
-        return
-    task_id, proof = int(parts[1]), parts[2].strip()
-    if not proof:
-        await message.answer("Доказательство не должно быть пустым.")
-        return
-    if len(proof) > 1000:
-        await message.answer("Доказательство слишком длинное. Максимум 1000 символов.")
+@dp.callback_query(F.data.startswith("task_claim_cancel_"))
+async def task_claim_cancel_handler(callback: CallbackQuery):
+    try:
+        task_id = int(callback.data.rsplit("_", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректное задание.", show_alert=True)
         return
     async with db_connect() as db:
+        await db.execute("UPDATE claims SET status='cancelled' WHERE task_id=? AND worker_id=? AND status='claimed'",
+                         (task_id, callback.from_user.id))
+        await db.commit()
+    await safe_edit(callback.message, "Задание отменено. Можешь выбрать другое.", back_keyboard())
+    await callback.answer("Отменено.")
+
+
+@dp.callback_query(F.data.startswith("task_sub_verify_"))
+async def task_subscription_verify_handler(callback: CallbackQuery, bot: Bot):
+    try:
+        task_id = int(callback.data.rsplit("_", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректное задание.", show_alert=True)
+        return
+    uid = callback.from_user.id
+    async with db_connect() as db:
         await db.execute("BEGIN IMMEDIATE")
-        claim = await (await db.execute("""SELECT c.id, t.owner_id, t.reward
-            FROM claims c JOIN tasks t ON t.id=c.task_id
-            WHERE c.task_id=? AND c.worker_id=? AND c.status='claimed' AND t.status='active'""",
-            (task_id, message.from_user.id))).fetchone()
-        if not claim:
+        task = await (await db.execute(
+            "SELECT * FROM tasks WHERE id=? AND status='active'", (task_id,))).fetchone()
+        claim = await (await db.execute(
+            "SELECT id FROM claims WHERE task_id=? AND worker_id=? AND status='claimed'",
+            (task_id, uid))).fetchone()
+        if not task or task["kind"] != "subscription" or not claim:
             await db.rollback()
-            await message.answer("Активное задание не найдено.")
+            await callback.answer("Активное задание не найдено.", show_alert=True)
             return
-        await db.execute("UPDATE claims SET status='submitted', proof=? WHERE id=?",
+        try:
+            chat = await resolve_public_channel(bot, task["link"])
+            member = await bot.get_chat_member(chat.id, uid)
+        except PermissionError:
+            await db.rollback()
+            await callback.answer("Владелец задания должен добавить BOOSTORA администратором канала.", show_alert=True)
+            return
+        except ValueError as exc:
+            await db.rollback()
+            await callback.answer(str(exc), show_alert=True)
+            return
+        except Exception:
+            await db.rollback()
+            log.exception("Subscription verification failed for task_id=%s", task_id)
+            await callback.answer("Не удалось проверить подписку. Попробуй позже.", show_alert=True)
+            return
+        is_member = member.status in ("member", "administrator", "creator") or (
+            member.status == "restricted" and bool(getattr(member, "is_member", False)))
+        if not is_member:
+            await db.rollback()
+            await callback.answer("Подписка пока не найдена. Подпишись и повтори проверку.", show_alert=True)
+            return
+        if task["completed"] >= task["quantity"] or task["remaining_budget"] < task["reward"]:
+            await db.rollback()
+            await callback.answer("Задание уже завершено.", show_alert=True)
+            return
+        worker = await (await db.execute("SELECT banned FROM users WHERE user_id=?", (uid,))).fetchone()
+        if not worker or worker["banned"]:
+            await db.rollback()
+            await callback.answer("Доступ ограничен.", show_alert=True)
+            return
+        await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (task["reward"], uid))
+        await record_ledger(db, uid, task["reward"], "task_reward",
+                            f"Награда за подписку по заданию #{task_id}", f"claim:{claim['id']}")
+        completed = task["completed"] + 1
+        remaining = task["remaining_budget"] - task["reward"]
+        status = "completed" if completed >= task["quantity"] else "active"
+        await db.execute("UPDATE tasks SET completed=?,remaining_budget=?,status=? WHERE id=?",
+                         (completed, remaining, status, task_id))
+        await db.execute("UPDATE claims SET status='approved',reviewed_at=CURRENT_TIMESTAMP WHERE id=?",
+                         (claim["id"],))
+        await db.commit()
+    await safe_edit(callback.message,
+        f"✅ <b>ПОДПИСКА ПОДТВЕРЖДЕНА</b>\n\nНачислено: <b>+{task['reward']:,} BOOST</b>",
+        InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ К заданиям", callback_data="tasks")]]))
+    await callback.answer("Подписка подтверждена!")
+
+
+@dp.message(Command("proof"))
+async def proof_handler(message: Message):
+    await message.answer(
+        "📸 Для заданий на реакцию отправь скриншот именно как фото в этот чат. "
+        "Укажи номер задания в подписи, например #123. Для подписки нажми кнопку автоматической проверки.")
+
+
+@dp.message(F.photo)
+async def reaction_photo_proof_handler(message: Message, bot: Bot):
+    uid = message.from_user.id
+    if await is_banned(uid):
+        await message.answer("⛔ Доступ ограничен.")
+        return
+    caption = (message.caption or "").strip()
+    match = re.search(r"#?(\d+)", caption)
+    task_id = int(match.group(1)) if match else None
+    async with db_connect() as db:
+        if task_id is not None:
+            rows = await (await db.execute("""SELECT c.id,c.task_id,t.owner_id,t.reward
+                FROM claims c JOIN tasks t ON t.id=c.task_id
+                WHERE c.task_id=? AND c.worker_id=? AND c.status='claimed'
+                AND t.kind='reaction' AND t.status='active'""", (task_id, uid))).fetchall()
+        else:
+            rows = await (await db.execute("""SELECT c.id,c.task_id,t.owner_id,t.reward
+                FROM claims c JOIN tasks t ON t.id=c.task_id
+                WHERE c.worker_id=? AND c.status='claimed'
+                AND t.kind='reaction' AND t.status='active'
+                ORDER BY c.id DESC""", (uid,))).fetchall()
+        if len(rows) != 1:
+            if not rows:
+                await message.answer("Не нашёл активное задание на реакцию. Сначала возьми задание в каталоге.")
+            else:
+                await message.answer("У тебя несколько заданий на реакцию. Добавь номер задания в подпись к скриншоту, например #123.")
+            return
+        claim = rows[0]
+        photo_id = message.photo[-1].file_id
+        proof = "photo:" + photo_id + (("\n" + caption) if caption else "")
+        await db.execute("UPDATE claims SET status='submitted',proof=? WHERE id=?",
                          (proof, claim["id"]))
         await db.commit()
     kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="✅ Одобрить", callback_data=f"approve_{task_id}_{message.from_user.id}"),
-        InlineKeyboardButton(text="❌ Отклонить", callback_data=f"reject_{task_id}_{message.from_user.id}")
+        InlineKeyboardButton(text="✅ Одобрить", callback_data=f"approve_{claim['task_id']}_{uid}"),
+        InlineKeyboardButton(text="❌ Отклонить", callback_data=f"reject_{claim['task_id']}_{uid}")
     ]])
     try:
-        await bot.send_message(claim["owner_id"],
-            f"📩 <b>Подтверждение задания #{task_id}</b>\n"
-            f"Исполнитель: <code>{message.from_user.id}</code>\n"
-            f"Доказательство: {html.escape(proof)}",
+        await bot.send_photo(
+            chat_id=claim["owner_id"], photo=photo_id,
+            caption=f"📩 <b>Доказательство задания #{claim['task_id']}</b>\n"
+                    f"Исполнитель: <code>{uid}</code>\n"
+                    "Проверь скриншот и выбери решение.",
             reply_markup=kb, parse_mode="HTML")
+        await message.answer("📨 Скриншот отправлен владельцу задания на проверку.")
     except TelegramForbiddenError:
-        pass
-    await message.answer("📨 Подтверждение отправлено владельцу задания.")
+        await message.answer("⚠️ Скриншот сохранён, но владелец задания не может получить сообщение. Попроси его открыть бота и повтори позже.")
+    except Exception:
+        log.exception("Failed to forward reaction proof claim_id=%s", claim["id"])
+        await message.answer("⚠️ Скриншот сохранён, но не удалось уведомить владельца.")
+
+
 
 
 async def review_claim(callback: CallbackQuery, bot: Bot, approve: bool):
