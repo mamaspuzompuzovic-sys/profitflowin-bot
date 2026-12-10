@@ -3,6 +3,8 @@ import asyncio
 import math
 import os
 import re
+import sqlite3
+import tempfile
 from html import escape
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -18,6 +20,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     LabeledPrice,
     PreCheckoutQuery,
+    FSInputFile,
 )
 from aiogram.exceptions import TelegramBadRequest
 
@@ -202,6 +205,16 @@ async def register_user(user_id, username=None, first_name=None, referrer=None):
             WHERE user_id=?
         """, (username, first_name, user_id))
         await db.commit()
+
+
+async def create_database_backup(destination):
+    """Create a transactionally consistent SQLite snapshot, including WAL changes."""
+    async with db_connect() as source:
+        target = sqlite3.connect(destination)
+        try:
+            await source.backup(target)
+        finally:
+            target.close()
 
 
 async def get_user(user_id):
@@ -1377,6 +1390,30 @@ async def withdrawals_handler(message: Message):
         )
     lines.append("\nДеньги автоматически не отправляются. Провайдер ещё не подключён.")
     await message.answer("\n".join(lines), parse_mode="HTML")
+
+
+@dp.message(Command("backup"))
+async def backup_handler(message: Message):
+    if not ADMIN_ID or message.from_user.id != ADMIN_ID:
+        await message.answer("⛔ Команда доступна только администратору.")
+        return
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix="boostora-backup-", suffix=".sqlite3", delete=False
+        ) as temp_file:
+            temp_path = temp_file.name
+        await create_database_backup(temp_path)
+        await message.answer_document(
+            FSInputFile(temp_path, filename="boostora-backup.sqlite3"),
+            caption="🔐 Резервная копия базы BOOSTORA. Храни файл в безопасном месте."
+        )
+    except Exception:
+        await message.answer("Не удалось создать или отправить резервную копию.")
+        raise
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
 
 
 @dp.message(Command("myid"))
