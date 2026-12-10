@@ -111,6 +111,52 @@ async def init_db():
             )
         """)
 
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS ledger (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                amount INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                reference TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS daily_rewards (
+                user_id INTEGER NOT NULL,
+                reward_date TEXT NOT NULL,
+                amount INTEGER NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (user_id, reward_date)
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS promo_codes (
+                code TEXT PRIMARY KEY,
+                amount INTEGER NOT NULL,
+                max_uses INTEGER NOT NULL,
+                used_count INTEGER NOT NULL DEFAULT 0,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS promo_uses (
+                code TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (code, user_id)
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS referral_rewards (
+                referred_user_id INTEGER PRIMARY KEY,
+                referrer_id INTEGER NOT NULL,
+                amount INTEGER NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_ledger_user ON ledger(user_id, id DESC)")
         await db.commit()
 
 
@@ -121,6 +167,16 @@ async def register_user(user_id, username=None, first_name=None, referrer=None):
             (user_id, username, first_name, referrer)
             VALUES (?, ?, ?, ?)
         """, (user_id, username, first_name, referrer))
+        if referrer and referrer != user_id:
+            cursor = await db.execute(
+                "SELECT user_id FROM users WHERE user_id=? AND banned=0",
+                (referrer,)
+            )
+            if await cursor.fetchone():
+                await db.execute("""
+                    UPDATE users SET referrer=?
+                    WHERE user_id=? AND referrer IS NULL
+                """, (referrer, user_id))
         await db.execute("""
             UPDATE users
             SET username=?, first_name=?
@@ -157,6 +213,16 @@ def main_keyboard():
             InlineKeyboardButton(
                 text="➕ Создать задание",
                 callback_data="create_help"
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text="🎁 Ежедневный бонус",
+                callback_data="daily"
+            ),
+            InlineKeyboardButton(
+                text="🎟 Промокод",
+                callback_data="promo_help"
             ),
         ],
         [
@@ -405,6 +471,10 @@ async def successful_payment_handler(message: Message):
             UPDATE users SET balance=balance+?
             WHERE user_id=?
         """, (boost, message.from_user.id))
+        await db.execute("""
+            INSERT INTO ledger (user_id, amount, reason, reference)
+            VALUES (?, ?, 'stars_topup', ?)
+        """, (message.from_user.id, boost, charge_id))
 
         await db.commit()
 
@@ -495,6 +565,10 @@ async def create_task_handler(message: Message):
             "UPDATE users SET balance=balance-? WHERE user_id=?",
             (total, message.from_user.id)
         )
+        await db.execute("""
+            INSERT INTO ledger (user_id, amount, reason, reference)
+            VALUES (?, ?, 'task_reserve', ?)
+        """, (message.from_user.id, -total, "task creation"))
 
         cursor = await db.execute("""
             INSERT INTO tasks
@@ -741,6 +815,33 @@ async def approve_handler(callback: CallbackQuery, bot: Bot):
             UPDATE users SET balance=balance+?
             WHERE user_id=?
         """, (reward, worker_id))
+        await db.execute("""
+            INSERT INTO ledger (user_id, amount, reason, reference)
+            VALUES (?, ?, 'task_reward', ?)
+        """, (worker_id, reward, f"task:{task_id}"))
+
+        cursor = await db.execute(
+            "SELECT referrer FROM users WHERE user_id=?",
+            (worker_id,)
+        )
+        worker_row = await cursor.fetchone()
+        if worker_row and worker_row["referrer"]:
+            referral_bonus = 5000
+            await db.execute("""
+                INSERT OR IGNORE INTO referral_rewards
+                (referred_user_id, referrer_id, amount)
+                VALUES (?, ?, ?)
+            """, (worker_id, worker_row["referrer"], referral_bonus))
+            cursor = await db.execute("SELECT changes() AS inserted")
+            if (await cursor.fetchone())["inserted"]:
+                await db.execute("""
+                    UPDATE users SET balance=balance+?
+                    WHERE user_id=?
+                """, (referral_bonus, worker_row["referrer"]))
+                await db.execute("""
+                    INSERT INTO ledger (user_id, amount, reason, reference)
+                    VALUES (?, ?, 'referral_bonus', ?)
+                """, (worker_row["referrer"], referral_bonus, f"invite:{worker_id}"))
 
         await db.execute("""
             UPDATE claims SET status='approved'
@@ -793,6 +894,191 @@ async def approve_handler(callback: CallbackQuery, bot: Bot):
             )
         except Exception:
             pass
+
+
+
+# =========================================================
+# BOOSTORA 2.0 — daily rewards, promo codes and admin tools
+# =========================================================
+
+DAILY_REWARD = 500
+
+
+@dp.callback_query(F.data == "daily")
+async def daily_reward_handler(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    if await is_banned(user_id):
+        await callback.answer("Доступ ограничен.", show_alert=True)
+        return
+    today = datetime.now(timezone.utc).date().isoformat()
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            await db.execute(
+                "INSERT INTO daily_rewards (user_id, reward_date, amount) VALUES (?, ?, ?)",
+                (user_id, today, DAILY_REWARD)
+            )
+        except aiosqlite.IntegrityError:
+            await db.rollback()
+            await callback.answer("Сегодня бонус уже получен. Возвращайся завтра!", show_alert=True)
+            return
+        await db.execute(
+            "UPDATE users SET balance=balance+? WHERE user_id=?",
+            (DAILY_REWARD, user_id)
+        )
+        await db.execute("""
+            INSERT INTO ledger (user_id, amount, reason, reference)
+            VALUES (?, ?, 'daily_reward', ?)
+        """, (user_id, DAILY_REWARD, today))
+        await db.commit()
+    await callback.answer(f"+{DAILY_REWARD} BOOST начислено!", show_alert=True)
+
+
+@dp.callback_query(F.data == "promo_help")
+async def promo_help_handler(callback: CallbackQuery):
+    await callback.message.answer(
+        "🎟 Для активации отправь команду: <code>/promo КОД</code>",
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+@dp.message(Command("promo"))
+async def promo_handler(message: Message):
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) != 2:
+        await message.answer("Формат: /promo КОД")
+        return
+    code = parts[1].strip().upper()
+    if not re.fullmatch(r"[A-Z0-9_-]{3,32}", code):
+        await message.answer("Некорректный формат промокода.")
+        return
+    user_id = message.from_user.id
+    if await is_banned(user_id):
+        await message.answer("⛔ Доступ ограничен.")
+        return
+
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute("""
+            SELECT amount, max_uses, used_count, active
+            FROM promo_codes WHERE code=?
+        """, (code,))
+        promo = await cursor.fetchone()
+        if not promo or not promo["active"] or promo["used_count"] >= promo["max_uses"]:
+            await db.rollback()
+            await message.answer("Промокод не найден или лимит активаций исчерпан.")
+            return
+        try:
+            await db.execute(
+                "INSERT INTO promo_uses (code, user_id) VALUES (?, ?)",
+                (code, user_id)
+            )
+        except aiosqlite.IntegrityError:
+            await db.rollback()
+            await message.answer("Ты уже активировал этот промокод.")
+            return
+        await db.execute(
+            "UPDATE promo_codes SET used_count=used_count+1 WHERE code=?",
+            (code,)
+        )
+        await db.execute(
+            "UPDATE users SET balance=balance+? WHERE user_id=?",
+            (promo["amount"], user_id)
+        )
+        await db.execute("""
+            INSERT INTO ledger (user_id, amount, reason, reference)
+            VALUES (?, ?, 'promo_code', ?)
+        """, (user_id, promo["amount"], code))
+        await db.commit()
+    await message.answer(
+        f"🎉 Промокод активирован! Начислено {promo['amount']:,} BOOST."
+    )
+
+
+@dp.message(Command("admin"))
+async def admin_handler(message: Message):
+    if not ADMIN_ID or message.from_user.id != ADMIN_ID:
+        await message.answer("⛔ Команда доступна только администратору.")
+        return
+    async with db_connect() as db:
+        cursor = await db.execute("SELECT COUNT(*) AS n FROM users")
+        users_count = (await cursor.fetchone())["n"]
+        cursor = await db.execute("SELECT COUNT(*) AS n FROM tasks")
+        tasks_count = (await cursor.fetchone())["n"]
+        cursor = await db.execute("SELECT COUNT(*) AS n FROM claims WHERE status='submitted'")
+        pending_count = (await cursor.fetchone())["n"]
+        cursor = await db.execute("SELECT COALESCE(SUM(balance), 0) AS n FROM users")
+        balance_sum = (await cursor.fetchone())["n"]
+        cursor = await db.execute("SELECT COUNT(*) AS n FROM payments")
+        payments_count = (await cursor.fetchone())["n"]
+    await message.answer(
+        "🛡 <b>BOOSTORA ADMIN</b>\n\n"
+        f"👥 Пользователей: {users_count}\n"
+        f"📋 Заданий: {tasks_count}\n"
+        f"⏳ На проверке: {pending_count}\n"
+        f"💎 Балансы: {balance_sum:,} BOOST\n"
+        f"⭐ Платежей Stars: {payments_count}\n\n"
+        "Создать промокод: <code>/makepromo CODE AMOUNT USES</code>",
+        parse_mode="HTML"
+    )
+
+
+@dp.message(Command("makepromo"))
+async def makepromo_handler(message: Message):
+    if not ADMIN_ID or message.from_user.id != ADMIN_ID:
+        await message.answer("⛔ Команда доступна только администратору.")
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 4:
+        await message.answer("Формат: /makepromo CODE AMOUNT USES")
+        return
+    code = parts[1].upper()
+    if not re.fullmatch(r"[A-Z0-9_-]{3,32}", code):
+        await message.answer("Код: 3–32 символа A-Z, 0-9, _ или -.")
+        return
+    if not parts[2].isdigit() or not parts[3].isdigit():
+        await message.answer("Сумма и лимит должны быть числами.")
+        return
+    amount, uses = int(parts[2]), int(parts[3])
+    if amount < 1 or amount > 10_000_000 or uses < 1 or uses > 100_000:
+        await message.answer("Сумма: 1–10 000 000 BOOST; активации: 1–100 000.")
+        return
+    async with db_connect() as db:
+        try:
+            await db.execute(
+                "INSERT INTO promo_codes (code, amount, max_uses) VALUES (?, ?, ?)",
+                (code, amount, uses)
+            )
+            await db.commit()
+        except aiosqlite.IntegrityError:
+            await message.answer("Такой промокод уже существует.")
+            return
+    await message.answer(
+        f"✅ Промокод <code>{code}</code> создан: {amount:,} BOOST, активаций: {uses}.",
+        parse_mode="HTML"
+    )
+
+
+@dp.message(Command("ledger"))
+async def ledger_handler(message: Message):
+    async with db_connect() as db:
+        cursor = await db.execute("""
+            SELECT amount, reason, created_at
+            FROM ledger WHERE user_id=?
+            ORDER BY id DESC LIMIT 10
+        """, (message.from_user.id,))
+        rows = await cursor.fetchall()
+    if not rows:
+        await message.answer("История операций пока пуста.")
+        return
+    lines = ["📒 <b>Последние операции</b>"]
+    for row in rows:
+        sign = "+" if row["amount"] > 0 else ""
+        lines.append(f"{sign}{row['amount']:,} BOOST — {row['reason']} ({row['created_at']})")
+    await message.answer("\\n".join(lines), parse_mode="HTML")
+
+
 
 # =========================================================
 # Application startup
