@@ -30,7 +30,13 @@ APP_NAME = "BOOSTORA"
 CURRENCY = "BOOST"
 COMMISSION = 0.10
 REFERRAL_RATE = 0.05
-STAR_PACKAGES = {50: 90_000, 2499: 4_500_000}
+# Fixed exchange rate: 1 Telegram Star = 1,800 internal BOOST.
+STAR_PACKAGES = {stars: stars * 1_800 for stars in (
+    25, 50, 75, 100, 125, 150, 200, 250, 300, 400, 500,
+    600, 750, 900, 1_000, 1_250, 1_500, 1_750, 2_000,
+    2_250, 2_500, 2_750, 3_000, 3_250, 3_500, 3_750,
+    4_000, 4_250, 4_500, 4_750, 5_000
+)}
 MIN_REWARD = {"reaction": 750, "subscription": 900}
 MAX_TASKS_PER_USER = 20
 MAX_TASK_QUANTITY = 1000
@@ -207,15 +213,24 @@ async def profile_handler(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "topup")
 async def topup_handler(callback: CallbackQuery):
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="50 ⭐ — 90 000 BOOST", callback_data="buy_50")],
-        [InlineKeyboardButton(text="2499 ⭐ — 4 500 000 BOOST", callback_data="buy_2499")],
-        [InlineKeyboardButton(text="⬅️ Назад", callback_data="home")],
-    ])
+    amounts = list(STAR_PACKAGES)
+    rows = []
+    for index in range(0, len(amounts), 2):
+        pair = amounts[index:index + 2]
+        rows.append([
+            InlineKeyboardButton(
+                text=f"{stars:,} ⭐ · {STAR_PACKAGES[stars]:,} BOOST",
+                callback_data=f"buy_{stars}"
+            ) for stars in pair
+        ])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="home")])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
     await safe_edit(callback.message,
-        "💎 <b>ПОПОЛНЕНИЕ BOOST</b>\n\nВыбери пакет Telegram Stars. "
-        "Платёж получает бот, а BOOST начисляется на внутренний баланс покупателя. "
-        "Вывод BOOST пользователями не предусмотрен.", kb)
+        "💎 <b>ПОПОЛНЕНИЕ BOOST</b>\\n\\n"
+        "Выбери сумму от 25 до 5 000 Telegram Stars.\\n"
+        "Курс: 1 ⭐ = 1 800 BOOST.\\n\\n"
+        "Оплата поступает владельцу бота, BOOST зачисляется на твой внутренний баланс. "
+        "Вывод реальных денег пользователями не предусмотрен.", kb)
     await callback.answer()
 
 
@@ -655,8 +670,61 @@ async def admin_handler(message: Message):
         f"Пользователей: {users['n']}\nЗаданий: {tasks['n']}\n"
         f"Получено Stars: {payments['n']} ⭐\n"
         f"Суммарные балансы: {balances['n']:,} BOOST\n\n"
-        "Команды:\n/give USER_ID BOOST\n/ban USER_ID\n/unban USER_ID\n"
-        "/user USER_ID\n/broadcast ТЕКСТ\n/backup — скачать резервную копию", parse_mode="HTML")
+        "Команды:\\n/finance — финансовая сводка\\n/payments — последние платежи\\n"
+        "/give USER_ID BOOST\\n/ban USER_ID\\n/unban USER_ID\\n"
+        "/user USER_ID\\n/broadcast ТЕКСТ\\n/backup — скачать резервную копию", parse_mode="HTML")
+
+
+@dp.message(Command("finance"))
+async def admin_finance_handler(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    async with db_connect() as db:
+        row = await (await db.execute("""
+            SELECT COUNT(*) AS payments_count,
+                   COALESCE(SUM(stars), 0) AS stars_total,
+                   COALESCE(SUM(boost), 0) AS boost_total,
+                   COALESCE(SUM(CASE WHEN date(created_at)=date('now') THEN stars ELSE 0 END), 0) AS stars_today,
+                   COALESCE(SUM(CASE WHEN date(created_at)=date('now') THEN 1 ELSE 0 END), 0) AS payments_today
+            FROM payments
+        """)).fetchone()
+        users = await (await db.execute("SELECT COUNT(*) AS n FROM users")).fetchone()
+    await message.answer(
+        "📊 <b>ФИНАНСЫ BOOSTORA</b>\\n\\n"
+        f"Всего платежей: <b>{row['payments_count']}</b>\\n"
+        f"Получено Stars: <b>{row['stars_total']:,} ⭐</b>\\n"
+        f"Платежей сегодня: <b>{row['payments_today']}</b>\\n"
+        f"Stars сегодня: <b>{row['stars_today']:,} ⭐</b>\\n"
+        f"Начислено покупателям: <b>{row['boost_total']:,} BOOST</b>\\n"
+        f"Пользователей: <b>{users['n']}</b>\\n\\n"
+        "Это суммы успешно обработанных платежей, а не баланс для вывода.",
+        parse_mode="HTML"
+    )
+
+
+@dp.message(Command("payments"))
+async def admin_payments_handler(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    async with db_connect() as db:
+        rows = await (await db.execute("""
+            SELECT p.user_id, u.username, p.stars, p.boost, p.created_at
+            FROM payments p
+            LEFT JOIN users u ON u.user_id=p.user_id
+            ORDER BY p.id DESC LIMIT 15
+        """)).fetchall()
+    if not rows:
+        await message.answer("💳 Успешных платежей пока нет.")
+        return
+    lines = ["💳 <b>ПОСЛЕДНИЕ 15 ПЛАТЕЖЕЙ</b>", ""]
+    for row in rows:
+        username = "@" + html.escape(row["username"]) if row["username"] else f"ID {row['user_id']}"
+        lines.append(
+            f"• {username} — <b>{row['stars']:,} ⭐</b> → "
+            f"{row['boost']:,} BOOST\\n"
+            f"<i>{html.escape(str(row['created_at']))}</i>"
+        )
+    await message.answer("\\n".join(lines), parse_mode="HTML")
 
 
 @dp.message(Command("user"))
