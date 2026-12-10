@@ -1378,6 +1378,7 @@ async def channel_verify_handler(callback: CallbackQuery, bot: Bot):
         await callback.answer("Некорректная кампания.", show_alert=True)
         return
     uid = callback.from_user.id
+    referral_notifications = []
     async with db_connect() as db:
         await db.execute("BEGIN IMMEDIATE")
         campaign = await (await db.execute(
@@ -2934,6 +2935,7 @@ async def task_subscription_verify_handler(callback: CallbackQuery, bot: Bot):
         await callback.answer("Некорректное задание.", show_alert=True)
         return
     uid = callback.from_user.id
+    referral_notifications = []
     async with db_connect() as db:
         await db.execute("BEGIN IMMEDIATE")
         task = await (await db.execute(
@@ -2995,8 +2997,17 @@ async def task_subscription_verify_handler(callback: CallbackQuery, bot: Bot):
                          (completed, remaining, status, task_id))
         await db.execute("UPDATE claims SET status='approved',reviewed_at=CURRENT_TIMESTAMP WHERE id=?",
                          (claim["id"],))
-        referral_notifications = await mark_user_first_task(db, worker_id)
+        referral_notifications.extend(await mark_user_first_task(db, uid))
         await db.commit()
+    for recipient_id, amount, reason in referral_notifications:
+        try:
+            notification_text = (
+                f"{reason}! Начислено <b>+{amount:,} BOOST</b>."
+                if amount else f"{reason}."
+            )
+            await bot.send_message(recipient_id, notification_text, parse_mode="HTML")
+        except Exception:
+            log.info("Growth reward notification could not be delivered")
     await safe_edit(callback.message,
         f"✅ <b>ПОДПИСКА ПОДТВЕРЖДЕНА</b>\n\nНачислено: <b>+{task['reward']:,} BOOST</b>",
         InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ К заданиям", callback_data="tasks")]]))
