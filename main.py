@@ -3046,7 +3046,7 @@ async def task_subscription_verify_handler(callback: CallbackQuery, bot: Bot):
                 member = await bot.get_chat_member(chat.id, uid)
         except PermissionError:
             await db.rollback()
-            await callback.answer("Владелец задания должен добавить BOOSTORA администратором канала.", show_alert=True)
+            await callback.answer("Владелец задания должен добавить BOOSTORA администратором канала или группы.", show_alert=True)
             return
         except ValueError as exc:
             await db.rollback()
@@ -3062,7 +3062,7 @@ async def task_subscription_verify_handler(callback: CallbackQuery, bot: Bot):
             (member.status == "restricted" and bool(getattr(member, "is_member", False))))
         if not is_member:
             await db.rollback()
-            await callback.answer("Подписка пока не найдена. Подпишись и повтори проверку.", show_alert=True)
+            await callback.answer("Условие пока не найдено. Выполни действие и повтори проверку.", show_alert=True)
             return
         if task["completed"] >= task["quantity"] or task["remaining_budget"] < task["reward"]:
             await db.rollback()
@@ -3207,7 +3207,7 @@ async def reaction_photo_proof_handler(message: Message, bot: Bot):
             if not rows:
                 await message.answer("Не нашёл активное задание на реакцию или запуск бота. Сначала возьми задание в каталоге.")
             else:
-                await message.answer("У тебя несколько заданий на реакцию. Добавь номер задания в подпись к скриншоту, например #123.")
+                await message.answer("У тебя несколько заданий на подтверждение. Добавь номер задания в подпись к скриншоту, например #123.")
             return
         claim = rows[0]
         photo_id = message.photo[-1].file_id
