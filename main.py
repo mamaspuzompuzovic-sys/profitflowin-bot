@@ -716,6 +716,9 @@ async def admin_handler(message: Message):
         return
     async with db_connect() as db:
         users = await (await db.execute("SELECT COUNT(*) AS n FROM users")).fetchone()
+        fees = await (await db.execute(
+            "SELECT COALESCE(SUM(-amount), 0) AS n FROM boost_ledger WHERE operation='platform_fee'"
+        )).fetchone()
         tasks = await (await db.execute("SELECT COUNT(*) AS n FROM tasks")).fetchone()
         payments = await (await db.execute("SELECT COALESCE(SUM(stars),0) AS n FROM payments")).fetchone()
         balances = await (await db.execute("SELECT COALESCE(SUM(balance),0) AS n FROM users")).fetchone()
@@ -725,7 +728,7 @@ async def admin_handler(message: Message):
         f"Получено Stars: {payments['n']} ⭐\n"
         f"Суммарные балансы: {balances['n']:,} BOOST\n\n"
         "Команды:\n/finance — финансовая сводка\n/payments — последние платежи\n"
-        "/give USER_ID BOOST\n/ban USER_ID\n/unban USER_ID\n"
+        "/give USER_ID BOOST\n/ledger USER_ID — история операций\n/ban USER_ID\n/unban USER_ID\n"
         "/user USER_ID\n/broadcast ТЕКСТ\n/backup — скачать резервную копию", parse_mode="HTML")
 
 
@@ -750,6 +753,7 @@ async def admin_finance_handler(message: Message):
         f"Платежей сегодня (UTC): <b>{row['payments_today']}</b>\n"
         f"Stars сегодня (UTC): <b>{row['stars_today']:,} ⭐</b>\n"
         f"Начислено покупателям: <b>{row['boost_total']:,} BOOST</b>\n"
+        f"Комиссии платформы: <b>{fees['n']:,} BOOST</b>\\n"
         f"Пользователей: <b>{users['n']}</b>\n\n"
         "Это суммы успешно обработанных платежей, а не баланс для вывода.",
         parse_mode="HTML"
