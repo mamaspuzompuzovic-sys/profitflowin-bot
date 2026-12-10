@@ -422,6 +422,43 @@ async def init_db():
             reward_type TEXT NOT NULL, amount INTEGER NOT NULL,
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
         )""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS growth_campaigns (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            starts_at TEXT NOT NULL,
+            ends_at TEXT NOT NULL,
+            reward INTEGER NOT NULL,
+            existing_grants_done INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""")
+        campaign_start = datetime.now(timezone.utc).replace(tzinfo=None)
+        campaign_end = campaign_start + timedelta(days=10)
+        await db.execute(
+            """INSERT OR IGNORE INTO growth_campaigns(id,starts_at,ends_at,reward)
+               VALUES(1,?,?,10000)""",
+            (campaign_start.strftime("%Y-%m-%d %H:%M:%S"),
+             campaign_end.strftime("%Y-%m-%d %H:%M:%S"))
+        )
+        # Grant existing users once. The marker prevents repeated grants after restarts.
+        campaign_state = await (await db.execute(
+            "SELECT existing_grants_done FROM growth_campaigns WHERE id=1"
+        )).fetchone()
+        if campaign_state and not campaign_state["existing_grants_done"]:
+            await db.commit()
+            await db.execute("BEGIN IMMEDIATE")
+            existing_users = await (await db.execute(
+                "SELECT user_id FROM users WHERE banned=0 ORDER BY user_id"
+            )).fetchall()
+            for existing in existing_users:
+                await credit_growth_reward(
+                    db, existing["user_id"],
+                    f"new_user_campaign_10d:{existing['user_id']}",
+                    "new_user_campaign", 10000,
+                    "Акция «Стартовый BOOST» — разовое начисление действующему пользователю",
+                    referred_id=existing["user_id"]
+                )
+            await db.execute(
+                "UPDATE growth_campaigns SET existing_grants_done=1 WHERE id=1"
+            )
         await db.execute("CREATE INDEX IF NOT EXISTS idx_growth_referrals ON growth_reward_events(referrer_id,reward_type,created_at)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_growth_recipient ON growth_reward_events(recipient_id,created_at)")
         await db.execute("""CREATE TABLE IF NOT EXISTS referral_partner_candidates (
@@ -576,8 +613,9 @@ async def activate_new_user_rewards(db, user_id):
         "SELECT referrer,banned FROM users WHERE user_id=?", (user_id,)
     )).fetchone()
     if not user or user["banned"]:
-        return {"welcome_reward": 0, "referrer": None, "inviter_reward": 0}
+        return {"welcome_reward": 0, "campaign_reward": 0, "referrer": None, "inviter_reward": 0}
     welcome_reward = 0
+    campaign_reward = 0
     inviter_reward = 0
     if await credit_growth_reward(
         db, user_id, f"welcome_signup:{user_id}", "welcome_signup",
@@ -585,6 +623,21 @@ async def activate_new_user_rewards(db, user_id):
         referred_id=user_id
     ):
         welcome_reward = WELCOME_SIGNUP_REWARD
+    campaign = await (await db.execute(
+        """SELECT c.reward FROM growth_campaigns c
+           JOIN users u ON u.user_id=?
+           WHERE c.id=1
+             AND datetime(u.joined_at)>=datetime(c.starts_at)
+             AND datetime(u.joined_at)<datetime(c.ends_at)
+             AND datetime('now')<datetime(c.ends_at)""",
+        (user_id,)
+    )).fetchone()
+    if campaign and await credit_growth_reward(
+        db, user_id, f"new_user_campaign_10d:{user_id}", "new_user_campaign",
+        campaign["reward"], "Акция «Стартовый BOOST» — бонус новому пользователю",
+        referred_id=user_id
+    ):
+        campaign_reward = campaign["reward"]
     referrer_id = user["referrer"]
     if referrer_id and await credit_growth_reward(
         db, referrer_id, f"referral_signup:{user_id}", "referral_signup",
@@ -595,6 +648,7 @@ async def activate_new_user_rewards(db, user_id):
         inviter_reward = REFERRAL_SIGNUP_REWARD
     return {
         "welcome_reward": welcome_reward,
+        "campaign_reward": campaign_reward,
         "referrer": referrer_id,
         "inviter_reward": inviter_reward,
     }
@@ -760,11 +814,20 @@ async def register_user(user_id, username=None, first_name=None, referrer=None):
         is_new = cur.rowcount == 1
         await db.execute("UPDATE users SET username=?, first_name=? WHERE user_id=?",
                          (username, first_name, user_id))
+        campaign = await (await db.execute(
+            """SELECT 1 FROM growth_campaigns c
+               JOIN users u ON u.user_id=?
+               WHERE c.id=1
+                 AND datetime(u.joined_at)>=datetime(c.starts_at)
+                 AND datetime(u.joined_at)<datetime(c.ends_at)""",
+            (user_id,)
+        )).fetchone()
         await db.commit()
         return {
             "is_new": is_new,
             "referrer": valid_referrer if is_new else None,
             "welcome_reward": 0,
+            "campaign_eligible": bool(campaign),
             "inviter_reward": 0,
         }
 
@@ -957,10 +1020,12 @@ async def consent_accept_handler(callback: CallbackQuery, bot: Bot):
             )
         except Exception:
             log.info("Referral signup notification could not be delivered")
-    bonus_note = (
-        f"\n\n🎁 Стартовый бонус новичка: <b>+{growth['welcome_reward']:,} BOOST</b>."
-        if growth["welcome_reward"] else ""
-    )
+    bonus_parts = []
+    if growth["welcome_reward"]:
+        bonus_parts.append(f"🎁 Стартовый бонус: <b>+{growth['welcome_reward']:,} BOOST</b>.")
+    if growth.get("campaign_reward"):
+        bonus_parts.append(f"🚀 Акция «Стартовый BOOST»: <b>+{growth['campaign_reward']:,} BOOST</b>.")
+    bonus_note = ("\n\n" + "\n".join(bonus_parts)) if bonus_parts else ""
     await safe_edit(callback.message,
         "✅ <b>Согласие сохранено.</b>\nТеперь доступны все разделы BOOSTORA." + bonus_note, main_keyboard())
     await callback.message.answer("⌨️ Главное меню BOOSTORA", reply_markup=main_reply_keyboard())
@@ -1023,11 +1088,17 @@ async def start_handler(message: Message):
         f"\n\n🎁 Бонус новичка: <b>+{registration['welcome_reward']:,} BOOST</b> уже на балансе!"
         if registration["welcome_reward"] else ""
     )
+    campaign_note = (
+        "\n\n🚀 <b>АКЦИЯ «СТАРТОВЫЙ BOOST»</b>\n"
+        "Каждый новый участник получает <b>10 000 BOOST</b> на развитие своего Telegram-проекта. "
+        "Бонус будет начислен после принятия правил. Акция действует 10 дней."
+        if registration.get("campaign_eligible") else ""
+    )
     if await is_banned(message.from_user.id):
         await message.answer("⛔ Доступ к BOOSTORA ограничен.")
         return
     if not await has_current_consent(message.from_user.id):
-        await message.answer(consent_screen_text() + welcome_note,
+        await message.answer(consent_screen_text() + campaign_note + welcome_note,
                              reply_markup=consent_keyboard(), parse_mode="HTML")
         return
     if is_admin(message.from_user.id):
@@ -1035,7 +1106,7 @@ async def start_handler(message: Message):
     await message.answer(
         "✨ <b>BOOSTORA</b>\nПлатформа заданий и вознаграждений.\n\n"
         "Выполняй задания, получай BOOST или создавай собственные.\n"
-        "BOOST — внутренняя валюта, не реальные деньги." + welcome_note,
+        "BOOST — внутренняя валюта, не реальные деньги." + campaign_note + welcome_note,
         reply_markup=(admin_reply_keyboard() if is_admin(message.from_user.id) else main_reply_keyboard()), parse_mode="HTML")
 
 
