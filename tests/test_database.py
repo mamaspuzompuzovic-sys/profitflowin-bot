@@ -1,0 +1,241 @@
+import asyncio
+import sqlite3
+
+import aiosqlite
+import pytest
+
+import main
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+@pytest.fixture
+def database(tmp_path, monkeypatch):
+    path = tmp_path / "boostora-test.sqlite3"
+    monkeypatch.setattr(main, "DB_PATH", str(path))
+    run(main.init_db())
+    return path
+
+
+def test_init_db_preserves_existing_users_and_adds_new_tables(tmp_path, monkeypatch):
+    path = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.execute("""
+            CREATE TABLE users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                first_name TEXT,
+                balance INTEGER NOT NULL DEFAULT 0,
+                referrer INTEGER,
+                warnings INTEGER NOT NULL DEFAULT 0,
+                banned INTEGER NOT NULL DEFAULT 0,
+                joined_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        db.execute(
+            "INSERT INTO users (user_id, username, balance) VALUES (7, 'legacy', 12345)"
+        )
+    monkeypatch.setattr(main, "DB_PATH", str(path))
+
+    run(main.init_db())
+
+    with sqlite3.connect(path) as db:
+        user = db.execute(
+            "SELECT username, balance FROM users WHERE user_id=7"
+        ).fetchone()
+        tables = {
+            row[0] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+    assert user == ("legacy", 12345)
+    assert {"ledger", "daily_rewards", "promo_codes", "promo_uses", "referral_rewards"} <= tables
+
+
+def test_daily_reward_can_only_be_claimed_once(database):
+    async def scenario():
+        async with main.db_connect() as db:
+            await db.execute("INSERT INTO users (user_id, balance) VALUES (1, 0)")
+            await db.execute("BEGIN IMMEDIATE")
+            await db.execute(
+                "INSERT INTO daily_rewards (user_id, reward_date, amount) VALUES (1, '2026-12-10', 500)"
+            )
+            await db.execute("UPDATE users SET balance=balance+500 WHERE user_id=1")
+            await db.commit()
+
+            await db.execute("BEGIN IMMEDIATE")
+            with pytest.raises(aiosqlite.IntegrityError):
+                await db.execute(
+                    "INSERT INTO daily_rewards (user_id, reward_date, amount) VALUES (1, '2026-12-10', 500)"
+                )
+            await db.rollback()
+
+            row = await (await db.execute(
+                "SELECT balance FROM users WHERE user_id=1"
+            )).fetchone()
+            return row["balance"]
+
+    assert run(scenario()) == 500
+
+
+def test_promo_code_max_uses_and_one_use_per_user(database):
+    async def scenario():
+        async with main.db_connect() as db:
+            await db.execute("INSERT INTO users (user_id) VALUES (1), (2)")
+            await db.execute(
+                "INSERT INTO promo_codes (code, amount, max_uses) VALUES ('TEST10', 100, 1)"
+            )
+            await db.commit()
+
+        async def redeem(user_id):
+            async with main.db_connect() as db:
+                await db.execute("BEGIN IMMEDIATE")
+                promo = await (await db.execute(
+                    "SELECT amount, max_uses, used_count FROM promo_codes WHERE code='TEST10'"
+                )).fetchone()
+                if promo["used_count"] >= promo["max_uses"]:
+                    await db.rollback()
+                    return False
+                try:
+                    await db.execute(
+                        "INSERT INTO promo_uses (code, user_id) VALUES ('TEST10', ?)",
+                        (user_id,),
+                    )
+                except aiosqlite.IntegrityError:
+                    await db.rollback()
+                    return False
+                await db.execute(
+                    "UPDATE promo_codes SET used_count=used_count+1 WHERE code='TEST10'"
+                )
+                await db.execute(
+                    "UPDATE users SET balance=balance+? WHERE user_id=?",
+                    (promo["amount"], user_id),
+                )
+                await db.commit()
+                return True
+
+        first = await redeem(1)
+        repeat = await redeem(1)
+        second_user = await redeem(2)
+        async with main.db_connect() as db:
+            promo = await (await db.execute(
+                "SELECT used_count FROM promo_codes WHERE code='TEST10'"
+            )).fetchone()
+            balances = await (await db.execute(
+                "SELECT user_id, balance FROM users ORDER BY user_id"
+            )).fetchall()
+        return first, repeat, second_user, promo["used_count"], [r["balance"] for r in balances]
+
+    assert run(scenario()) == (True, False, False, 1, [100, 0])
+
+
+def test_referral_reward_is_unique_per_invited_user(database):
+    async def scenario():
+        async with main.db_connect() as db:
+            await db.execute("INSERT INTO users (user_id) VALUES (10), (20)")
+            await db.execute("BEGIN IMMEDIATE")
+            await db.execute(
+                "INSERT OR IGNORE INTO referral_rewards (referred_user_id, referrer_id, amount) VALUES (20, 10, 5000)"
+            )
+            inserted_first = (await (await db.execute("SELECT changes()")).fetchone())[0]
+            await db.execute(
+                "INSERT OR IGNORE INTO referral_rewards (referred_user_id, referrer_id, amount) VALUES (20, 10, 5000)"
+            )
+            inserted_second = (await (await db.execute("SELECT changes()")).fetchone())[0]
+            if inserted_first:
+                await db.execute("UPDATE users SET balance=balance+5000 WHERE user_id=10")
+            if inserted_second:
+                await db.execute("UPDATE users SET balance=balance+5000 WHERE user_id=10")
+            await db.commit()
+            row = await (await db.execute(
+                "SELECT balance FROM users WHERE user_id=10"
+            )).fetchone()
+            return inserted_first, inserted_second, row["balance"]
+
+    assert run(scenario()) == (1, 0, 5000)
+
+
+def test_claim_slot_is_reserved_once_under_concurrency(database):
+    async def scenario():
+        async with main.db_connect() as db:
+            await db.execute("""
+                INSERT INTO tasks (owner_id, kind, link, reward, quantity, remaining_budget)
+                VALUES (99, 'reaction', 'https://t.me/example', 750, 1, 750)
+            """)
+            await db.commit()
+
+        async def reserve(worker_id):
+            async with main.db_connect() as db:
+                await db.execute("BEGIN IMMEDIATE")
+                count = (await (await db.execute(
+                    "SELECT COUNT(*) FROM claims WHERE task_id=1 AND status IN ('claimed', 'submitted')"
+                )).fetchone())[0]
+                if count >= 1:
+                    await db.rollback()
+                    return False
+                await db.execute(
+                    "INSERT INTO claims (task_id, worker_id) VALUES (1, ?)",
+                    (worker_id,),
+                )
+                await db.commit()
+                return True
+
+        results = await asyncio.gather(reserve(1), reserve(2))
+        async with main.db_connect() as db:
+            count = (await (await db.execute(
+                "SELECT COUNT(*) FROM claims WHERE task_id=1"
+            )).fetchone())[0]
+        return results, count
+
+    results, count = run(scenario())
+    assert sum(results) == 1
+    assert count == 1
+
+
+def test_proof_submission_guard_blocks_duplicate_update(database):
+    async def scenario():
+        async with main.db_connect() as db:
+            await db.execute("""
+                INSERT INTO tasks (owner_id, kind, link, reward, quantity, remaining_budget)
+                VALUES (99, 'reaction', 'https://t.me/example', 750, 1, 750)
+            """)
+            await db.execute(
+                "INSERT INTO claims (task_id, worker_id, status) VALUES (1, 1, 'claimed')"
+            )
+            await db.commit()
+            await db.execute("BEGIN IMMEDIATE")
+            first = await db.execute(
+                "UPDATE claims SET status='submitted', proof='proof' WHERE id=1 AND status='claimed'"
+            )
+            await db.commit()
+            await db.execute("BEGIN IMMEDIATE")
+            second = await db.execute(
+                "UPDATE claims SET status='submitted', proof='duplicate' WHERE id=1 AND status='claimed'"
+            )
+            await db.rollback()
+            return first.rowcount, second.rowcount
+
+    assert run(scenario()) == (1, 0)
+
+
+def test_payment_charge_id_is_unique(database):
+    async def scenario():
+        async with main.db_connect() as db:
+            await db.execute("INSERT INTO users (user_id) VALUES (1)")
+            await db.execute(
+                "INSERT INTO payments (user_id, charge_id, stars, boost) VALUES (1, 'charge-1', 50, 90000)"
+            )
+            await db.commit()
+            with pytest.raises(aiosqlite.IntegrityError):
+                await db.execute(
+                    "INSERT INTO payments (user_id, charge_id, stars, boost) VALUES (1, 'charge-1', 50, 90000)"
+                )
+            await db.rollback()
+            count = (await (await db.execute(
+                "SELECT COUNT(*) FROM payments WHERE charge_id='charge-1'"
+            )).fetchone())[0]
+            return count
+
+    assert run(scenario()) == 1
