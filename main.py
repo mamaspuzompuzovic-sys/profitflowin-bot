@@ -1,5 +1,6 @@
 import asyncio
 import html
+from collections import defaultdict, deque
 import logging
 import math
 import os
@@ -13,6 +14,7 @@ from pathlib import Path
 
 import aiosqlite
 from aiogram import Bot, Dispatcher, F
+from aiogram.dispatcher.middlewares.base import BaseMiddleware
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
@@ -42,6 +44,57 @@ MAX_TASKS_PER_USER = 20
 MAX_TASK_QUANTITY = 1000
 
 dp = Dispatcher()
+
+
+class SecurityMiddleware(BaseMiddleware):
+    """Per-process abuse throttling and global ban enforcement."""
+    def __init__(self):
+        self.events = defaultdict(deque)
+        self.last_logged = {}
+
+    async def __call__(self, handler, event, data):
+        user = getattr(event, "from_user", None)
+        if user is None:
+            return await handler(event, data)
+
+        if is_admin(user.id):
+            return await handler(event, data)
+
+        now = time.monotonic()
+        kind = "callback" if isinstance(event, CallbackQuery) else "message"
+        key = (user.id, kind)
+        window = self.events[key]
+        while window and now - window[0] > 10:
+            window.popleft()
+        limit = 15 if kind == "callback" else 8
+        if len(window) >= limit:
+            last = self.last_logged.get(key, 0)
+            if now - last > 30:
+                self.last_logged[key] = now
+                log.warning("Rate limit triggered: user_id=%s update_type=%s", user.id, kind)
+                await log_security_event(user.id, "rate_limit", f"{kind} burst")
+            if isinstance(event, CallbackQuery):
+                await event.answer("Слишком много действий. Подожди немного.", show_alert=True)
+            elif isinstance(event, Message):
+                await event.answer("Слишком много сообщений. Подожди немного.")
+            return None
+        window.append(now)
+
+        async with db_connect() as db:
+            row = await (await db.execute(
+                "SELECT banned FROM users WHERE user_id=?", (user.id,)
+            )).fetchone()
+        if row and row["banned"]:
+            if isinstance(event, CallbackQuery):
+                await event.answer("Доступ ограничен.", show_alert=True)
+            elif isinstance(event, Message):
+                await event.answer("⛔ Доступ ограничен.")
+            return None
+        return await handler(event, data)
+
+
+dp.message.outer_middleware(SecurityMiddleware())
+dp.callback_query.outer_middleware(SecurityMiddleware())
 
 
 @asynccontextmanager
@@ -95,6 +148,12 @@ async def init_db():
             reference TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
         )""")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_ledger_user ON boost_ledger(user_id, id DESC)")
+        await db.execute("""CREATE TABLE IF NOT EXISTS security_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
+            event TEXT NOT NULL, details TEXT NOT NULL DEFAULT '',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )""")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_security_events_created ON security_events(id DESC)")
         await db.execute("""CREATE TABLE IF NOT EXISTS schema_migrations (
             name TEXT PRIMARY KEY, applied_at TEXT DEFAULT CURRENT_TIMESTAMP
         )""")
@@ -134,6 +193,17 @@ async def record_ledger(db, user_id, amount, operation, description="", referenc
         VALUES (?, ?, ?, ?, ?, ?)""",
         (user_id, amount, balance["balance"], operation, description, reference))
     return cursor.lastrowid
+
+async def log_security_event(user_id, event, details=""):
+    try:
+        async with db_connect() as db:
+            await db.execute(
+                "INSERT INTO security_events(user_id, event, details) VALUES (?, ?, ?)",
+                (user_id, event, details[:300]))
+            await db.commit()
+    except Exception:
+        log.exception("Could not write security event")
+
 
 async def get_user(user_id):
     async with db_connect() as db:
@@ -510,11 +580,20 @@ async def claim_handler(callback: CallbackQuery):
 
 @dp.message(Command("proof"))
 async def proof_handler(message: Message, bot: Bot):
+    if await is_banned(message.from_user.id):
+        await message.answer("⛔ Доступ ограничен.")
+        return
     parts = (message.text or "").split(maxsplit=2)
     if len(parts) < 3 or not parts[1].isdigit():
         await message.answer("Формат: /proof ID описание или ссылка на доказательство")
         return
-    task_id, proof = int(parts[1]), parts[2][:1000]
+    task_id, proof = int(parts[1]), parts[2].strip()
+    if not proof:
+        await message.answer("Доказательство не должно быть пустым.")
+        return
+    if len(proof) > 1000:
+        await message.answer("Доказательство слишком длинное. Максимум 1000 символов.")
+        return
     async with db_connect() as db:
         await db.execute("BEGIN IMMEDIATE")
         claim = await (await db.execute("""SELECT c.id, t.owner_id, t.reward
@@ -565,6 +644,13 @@ async def review_claim(callback: CallbackQuery, bot: Bot, approve: bool):
             await callback.answer("Только владелец задания может проверить.", show_alert=True)
             return
         if approve:
+            worker = await (await db.execute(
+                "SELECT banned FROM users WHERE user_id=?", (worker_id,)
+            )).fetchone()
+            if not worker or worker["banned"]:
+                await db.rollback()
+                await callback.answer("Исполнитель заблокирован или не найден. Начисление отменено.", show_alert=True)
+                return
             if task["status"] != "active" or task["completed"] >= task["quantity"] or task["remaining_budget"] < task["reward"]:
                 await db.rollback()
                 await callback.answer("Задание закрыто или резерв исчерпан.", show_alert=True)
@@ -615,6 +701,9 @@ async def reject_handler(callback: CallbackQuery, bot: Bot):
 
 @dp.message(Command("cancel_task"))
 async def cancel_task_handler(message: Message):
+    if await is_banned(message.from_user.id):
+        await message.answer("⛔ Доступ ограничен.")
+        return
     parts = (message.text or "").split()
     if len(parts) != 2 or not parts[1].isdigit():
         await message.answer("Формат: /cancel_task ID")
@@ -734,7 +823,8 @@ async def admin_handler(message: Message):
         f"Суммарные балансы: {balances['n']:,} BOOST\n\n"
         "Команды:\n/finance — финансовая сводка\n/payments — последние платежи\n"
         "/give USER_ID BOOST\n/ledger USER_ID — история операций\n/ban USER_ID\n/unban USER_ID\n"
-        "/user USER_ID\n/broadcast ТЕКСТ\n/backup — скачать резервную копию", parse_mode="HTML")
+        "/user USER_ID\n/security — события безопасности\n/broadcast ТЕКСТ\n"
+        "/backup — скачать резервную копию", parse_mode="HTML")
 
 
 @dp.message(Command("finance"))
@@ -799,6 +889,29 @@ async def admin_ledger_handler(message: Message):
         lines.append(f"<code>{html.escape(row['created_at'])}</code>\n"
                      f"<b>{sign}{row['amount']:,} BOOST</b> · {html.escape(row['operation'])}\n"
                      f"{desc}{ref}\nОстаток: {row['balance_after']:,} BOOST")
+    await message.answer("\n\n".join(lines), parse_mode="HTML")
+
+
+@dp.message(Command("security"))
+async def admin_security_handler(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    async with db_connect() as db:
+        rows = await (await db.execute("""
+            SELECT user_id, event, details, created_at
+            FROM security_events ORDER BY id DESC LIMIT 20
+        """)).fetchall()
+    if not rows:
+        await message.answer("🛡 Подозрительных событий пока не зафиксировано.")
+        return
+    lines = ["🛡 <b>СОБЫТИЯ БЕЗОПАСНОСТИ</b>", ""]
+    for row in rows:
+        uid = str(row["user_id"]) if row["user_id"] is not None else "—"
+        lines.append(
+            f"<code>{html.escape(str(row['created_at']))}</code> · "
+            f"<b>{html.escape(row['event'])}</b> · ID <code>{html.escape(uid)}</code>\n"
+            f"{html.escape(row['details'])}"
+        )
     await message.answer("\n\n".join(lines), parse_mode="HTML")
 
 
