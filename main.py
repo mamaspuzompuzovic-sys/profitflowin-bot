@@ -193,8 +193,8 @@ class SecurityMiddleware(BaseMiddleware):
             if event.data not in allowed_callbacks:
                 async with db_connect() as db:
                     consent = await (await db.execute(
-                        "SELECT 1 FROM user_consents WHERE user_id=? AND terms_version=? AND privacy_version=?",
-                        (user.id, TERMS_VERSION, PRIVACY_VERSION)
+                        "SELECT 1 FROM user_consents WHERE user_id=?",
+                        (user.id,)
                     )).fetchone()
                 if not consent:
                     await event.answer("Сначала прими правила и политику.", show_alert=True)
@@ -453,8 +453,8 @@ def parse_topup_invoice(payload):
 async def has_current_consent(user_id):
     async with db_connect() as db:
         row = await (await db.execute(
-            "SELECT 1 FROM user_consents WHERE user_id=? AND terms_version=? AND privacy_version=?",
-            (user_id, TERMS_VERSION, PRIVACY_VERSION)
+            "SELECT 1 FROM user_consents WHERE user_id=?",
+            (user_id,)
         )).fetchone()
     return bool(row)
 
