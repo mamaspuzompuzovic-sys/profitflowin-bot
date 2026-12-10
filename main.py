@@ -2314,7 +2314,7 @@ async def task_wizard_text_input(message: Message, bot: Bot):
         if not re.fullmatch(r"https?://\S+", link) or len(link) > 500:
             await message.answer("Отправь корректную ссылку, начинающуюся с http:// или https://.")
             return
-        if draft["kind"] in ("subscription", "group", "boost", "views", "reaction"):
+        if draft["kind"] in ("subscription", "group", "boost", "views"):
             try:
                 await resolve_public_channel(bot, link)
             except (ValueError, PermissionError) as exc:
