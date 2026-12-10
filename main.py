@@ -956,8 +956,8 @@ async def auto_ban_user(user_id, reason, bot=None):
         await db.commit()
     if admin_ids() and bot:
         try:
-            await bot.send_message(
-                ADMIN_ID,
+            await notify_admins(
+                bot,
                 f"🚨 <b>Автоматический бан BOOSTORA</b>\nПользователь: <code>{user_id}</code>\n"
                 f"Причина: {html.escape(reason)}\nПользователь может подать /appeal.",
                 parse_mode="HTML")
@@ -1702,7 +1702,7 @@ async def profile_handler(callback: CallbackQuery):
 
 
 @dp.callback_query(F.data == "shop")
-async def shop_handler(callback: CallbackQuery):
+async def shop_handler(callback: CallbackQuery, answer: bool = True):
     async with db_connect() as db:
         owned_rows = await (await db.execute(
             "SELECT badge_id,equipped FROM user_badges WHERE user_id=?", (callback.from_user.id,)
@@ -1727,7 +1727,8 @@ async def shop_handler(callback: CallbackQuery):
         buttons.append([InlineKeyboardButton(text=button, callback_data=action)])
     buttons.append([InlineKeyboardButton(text="⬅️ Главное меню", callback_data="home")])
     await safe_edit(callback.message, "\n\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons))
-    await callback.answer()
+    if answer:
+        await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("shop_buy_"))
@@ -1757,7 +1758,7 @@ async def shop_buy_handler(callback: CallbackQuery):
         await db.execute("INSERT INTO user_badges(user_id,badge_id,equipped) VALUES(?,?,0)", (callback.from_user.id, badge_id))
         await record_ledger(db, callback.from_user.id, -item["price"], "shop_badge_purchase", f"Покупка: {item['name']}", f"shop_badge:{badge_id}")
         await db.commit()
-    await shop_handler(callback)
+    await shop_handler(callback, answer=False)
     await callback.answer(f"Куплено: {item['name']}!")
 
 
@@ -1775,7 +1776,7 @@ async def shop_equip_handler(callback: CallbackQuery):
         await db.execute("UPDATE user_badges SET equipped=0 WHERE user_id=?", (callback.from_user.id,))
         await db.execute("UPDATE user_badges SET equipped=1 WHERE user_id=? AND badge_id=?", (callback.from_user.id, badge_id))
         await db.commit()
-    await shop_handler(callback)
+    await shop_handler(callback, answer=False)
     await callback.answer("Значок установлен в профиле.")
 
 
@@ -2237,8 +2238,8 @@ async def successful_payment_handler(message: Message, bot: Bot):
         # Telegram, so repeated mismatches can also indicate an integration bug.
         if count and count["n"] == 3 and admin_ids():
             try:
-                await bot.send_message(
-                    ADMIN_ID,
+                await notify_admins(
+                    bot,
                     "⚠️ <b>Требуется проверка платежей BOOSTORA</b>\n"
                     f"Пользователь: <code>{message.from_user.id}</code>\n"
                     "За последние 24 часа получено 3 некорректных обновления оплаты. "
@@ -3475,9 +3476,56 @@ async def tasks_kind_handler(callback: CallbackQuery):
                         InlineKeyboardMarkup(inline_keyboard=[
                             [InlineKeyboardButton(text="⬅️ Категории", callback_data="tasks")]]))
     else:
+        rows.append([
+            InlineKeyboardButton(text="⭐ По награде", callback_data=f"tasks_order_{kind}_reward"),
+            InlineKeyboardButton(text="🕒 Сначала новые", callback_data=f"tasks_order_{kind}_new")
+        ])
         rows.append([InlineKeyboardButton(text="⬅️ Категории", callback_data="tasks")])
-        await safe_edit(callback.message, f"📋 <b>{TASK_KIND_LABELS.get(kind, 'ВСЕ ЗАДАНИЯ').upper()}</b>\n\nВыбери задание:",
+        await safe_edit(callback.message, f"📋 <b>{TASK_KIND_LABELS.get(kind, 'ВСЕ ЗАДАНИЯ').upper()}</b>\n\nВыбери задание. Можно изменить сортировку:",
                         InlineKeyboardMarkup(inline_keyboard=rows))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("tasks_order_"))
+async def tasks_order_handler(callback: CallbackQuery):
+    parts = callback.data.removeprefix("tasks_order_").rsplit("_", 1)
+    if len(parts) != 2:
+        await callback.answer("Некорректная сортировка.", show_alert=True)
+        return
+    kind, order = parts
+    if kind not in (*MIN_REWARD.keys(), "all") or order not in ("new", "reward"):
+        await callback.answer("Некорректная сортировка.", show_alert=True)
+        return
+    where = "t.status='active' AND t.completed<t.quantity"
+    params = ()
+    if kind != "all":
+        where += " AND t.kind=?"
+        params = (kind,)
+    order_sql = "t.reward DESC, t.id DESC" if order == "reward" else "t.id DESC"
+    async with db_connect() as db:
+        tasks = await (await db.execute(f"""SELECT t.*,
+            (SELECT COUNT(*) FROM claims c WHERE c.task_id=t.id AND c.status IN ('claimed','submitted')) AS pending
+            FROM tasks t WHERE {where} ORDER BY {order_sql} LIMIT 20""", params)).fetchall()
+    rows = []
+    for task in tasks:
+        free = max(0, task["quantity"] - task["completed"] - task["pending"])
+        if free and task["owner_id"] != callback.from_user.id:
+            rows.append([InlineKeyboardButton(
+                text=f"#{task['id']} {TASK_KIND_SHORT.get(task['kind'], '📌')} · {task['reward']:,} BOOST · мест {free}",
+                callback_data=f"task_open_{task['id']}")])
+    if rows:
+        rows.append([
+            InlineKeyboardButton(text="⭐ По награде", callback_data=f"tasks_order_{kind}_reward"),
+            InlineKeyboardButton(text="🕒 Сначала новые", callback_data=f"tasks_order_{kind}_new")
+        ])
+        rows.append([InlineKeyboardButton(text="⬅️ Категории", callback_data="tasks")])
+        title = TASK_KIND_LABELS.get(kind, "Все задания")
+        sort_label = "по награде" if order == "reward" else "сначала новые"
+        await safe_edit(callback.message, f"📋 <b>{html.escape(title)}</b> · {sort_label}\n\nВыбери задание:",
+                        InlineKeyboardMarkup(inline_keyboard=rows))
+    else:
+        await safe_edit(callback.message, "📋 Подходящих заданий пока нет.",
+                        InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Категории", callback_data="tasks")]]))
     await callback.answer()
 
 
@@ -4768,8 +4816,8 @@ async def appeal_handler(message: Message):
     await message.answer(f"📨 Апелляция #{appeal_id} отправлена администратору.")
     if admin_ids():
         try:
-            await message.bot.send_message(
-                ADMIN_ID, f"📨 <b>Новая апелляция #{appeal_id}</b>\n"
+            await notify_admins(
+                message.bot, f"📨 <b>Новая апелляция #{appeal_id}</b>\n"
                 f"Пользователь: <code>{user_id}</code>\n"
                 f"{html.escape(appeal_text)}\n\n"
                 f"Решение: /resolve {appeal_id} allow или /resolve {appeal_id} deny",
