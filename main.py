@@ -1159,6 +1159,99 @@ async def channel_mine_handler(callback: CallbackQuery):
     await callback.answer()
 
 
+def vip_menu_keyboard():
+    rows = [[InlineKeyboardButton(text=f"{days} дней · {stars:,} ⭐",
+                                  callback_data=f"vip_buy_{days}")]
+            for days, stars in VIP_PACKAGES.items()]
+    rows.extend([
+        [InlineKeyboardButton(text="📋 Мой VIP и покупки", callback_data="vip_status")],
+        [InlineKeyboardButton(text="🏆 Рейтинг VIP", callback_data="vip_leaderboard")],
+        [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="home")],
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.callback_query(F.data == "vip")
+async def vip_menu_handler(callback: CallbackQuery):
+    async with db_connect() as db:
+        user = await (await db.execute("SELECT vip_until FROM users WHERE user_id=?",
+                                       (callback.from_user.id,))).fetchone()
+    now = datetime.now(timezone.utc)
+    active = bool(user and user["vip_until"] and user["vip_until"] > now.isoformat())
+    status = f"Активен до: <b>{html.escape(user['vip_until'][:10])}</b>" if active else "Статус: <b>не активен</b>"
+    await safe_edit(callback.message,
+        "👑 <b>BOOSTORA VIP</b>\\\\n\\\\n" + status + "\\\\n\\\\n"
+        "Преимущества VIP:\\\\n🎁 +50% к ежедневному бонусу\\\\n⭐ +25% XP за действия\\\\n"
+        "💬 Приоритетная поддержка\\\\n🏅 VIP-достижения\\\\n👑 VIP-значок\\\\n"
+        "🏆 Отдельный рейтинг VIP\\\\n\\\\n"
+        "Выбери срок подписки. Оплата — Telegram Stars, активация автоматическая после подтверждения.",
+        vip_menu_keyboard())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "vip_status")
+async def vip_status_handler(callback: CallbackQuery):
+    async with db_connect() as db:
+        user = await (await db.execute("SELECT vip_until FROM users WHERE user_id=?",
+                                       (callback.from_user.id,))).fetchone()
+        rows = await (await db.execute(
+            "SELECT days,stars,created_at,refunded FROM vip_payments WHERE user_id=? ORDER BY id DESC LIMIT 10",
+            (callback.from_user.id,))).fetchall()
+    now = datetime.now(timezone.utc)
+    active = bool(user and user["vip_until"] and user["vip_until"] > now.isoformat())
+    lines = ["👑 <b>ТВОЯ ПОДПИСКА VIP</b>", "",
+             f"Статус: <b>{'активна' if active else 'не активна'}</b>"]
+    if active:
+        lines.append(f"Действует до: <b>{html.escape(user['vip_until'][:10])}</b>")
+    lines.append("\\\\n<b>История покупок:</b>")
+    for row in rows:
+        state = " · возврат" if row["refunded"] else ""
+        lines.append(f"• {row['days']} дн. · {row['stars']} ⭐ · {html.escape(row['created_at'])}{state}")
+    if not rows:
+        lines.append("Покупок пока нет.")
+    await safe_edit(callback.message, "\\\\n".join(lines), vip_menu_keyboard())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "vip_leaderboard")
+async def vip_leaderboard_handler(callback: CallbackQuery):
+    now = datetime.now(timezone.utc).isoformat()
+    async with db_connect() as db:
+        rows = await (await db.execute("""
+            SELECT username,first_name,xp,level FROM users
+            WHERE banned=0 AND vip_until>? ORDER BY xp DESC,level DESC,joined_at ASC LIMIT 10
+        """, (now,))).fetchall()
+    lines = ["👑 <b>ТОП-10 BOOSTORA VIP</b>", ""]
+    if not rows:
+        lines.append("Пока нет активных VIP-участников.")
+    else:
+        medals = ("🥇","🥈","🥉")
+        for i,row in enumerate(rows,1):
+            name = "@" + html.escape(row["username"]) if row["username"] else html.escape(row["first_name"] or "VIP")
+            lines.append(f"{medals[i-1] if i<=3 else str(i)+'.'} 👑 {name} · ур. {row['level']} · {row['xp']:,} XP")
+    await safe_edit(callback.message, "\\\\n".join(lines), vip_menu_keyboard())
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("vip_buy_"))
+async def vip_buy_handler(callback: CallbackQuery, bot: Bot):
+    try:
+        days = int(callback.data.rsplit("_", 1)[1])
+    except (ValueError, IndexError):
+        await callback.answer("Некорректный тариф.", show_alert=True)
+        return
+    stars = VIP_PACKAGES.get(days)
+    if not stars:
+        await callback.answer("Такой тариф не найден.", show_alert=True)
+        return
+    await bot.send_invoice(
+        chat_id=callback.from_user.id, title=f"BOOSTORA VIP · {days} дней",
+        description=f"VIP-подписка на {days} дней. +50% ежедневный бонус и +25% XP.",
+        payload=f"boostora_vip_{days}", currency="XTR",
+        prices=[LabeledPrice(label=f"BOOSTORA VIP на {days} дней", amount=stars)])
+    await callback.answer("Счёт на оплату отправлен.")
+
+
 @dp.callback_query(F.data == "topup")
 async def topup_handler(callback: CallbackQuery):
     amounts = list(STAR_PACKAGES)
@@ -1203,7 +1296,9 @@ async def buy_handler(callback: CallbackQuery, bot: Bot):
 @dp.pre_checkout_query()
 async def pre_checkout_handler(query: PreCheckoutQuery):
     stars = parse_topup_invoice(query.invoice_payload)
-    if stars is None or query.total_amount != stars or query.currency != "XTR":
+    vip_days = parse_vip_invoice(query.invoice_payload)
+    valid_vip = vip_days is not None and VIP_PACKAGES[vip_days] == query.total_amount
+    if not ((stars is not None and query.total_amount == stars) or valid_vip) or query.currency != "XTR":
         await query.answer(ok=False, error_message="Платёж не прошёл проверку.")
         return
     await query.answer(ok=True)
@@ -1213,6 +1308,54 @@ async def pre_checkout_handler(query: PreCheckoutQuery):
 async def successful_payment_handler(message: Message, bot: Bot):
     payment = message.successful_payment
     stars = payment.total_amount
+    vip_days = parse_vip_invoice(payment.invoice_payload)
+    if vip_days is not None:
+        if VIP_PACKAGES[vip_days] != stars or payment.currency != "XTR":
+            await log_security_event(message.from_user.id, "invalid_vip_payment",
+                                     f"stars={stars}; days={vip_days}; currency={payment.currency}")
+            await message.answer("⚠️ Не удалось проверить VIP-платёж. Обратись в поддержку.")
+            return
+        await register_user(message.from_user.id, message.from_user.username, message.from_user.first_name)
+        async with db_connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            duplicate = await (await db.execute(
+                "SELECT 1 FROM vip_payments WHERE charge_id=? UNION SELECT 1 FROM payments WHERE charge_id=?",
+                (payment.telegram_payment_charge_id, payment.telegram_payment_charge_id))).fetchone()
+            if duplicate:
+                await db.rollback()
+                await message.answer("Этот VIP-платёж уже обработан.")
+                return
+            user = await (await db.execute("SELECT vip_until FROM users WHERE user_id=?",
+                                           (message.from_user.id,))).fetchone()
+            now = datetime.now(timezone.utc)
+            base = datetime.fromisoformat(user["vip_until"]) if user["vip_until"] and user["vip_until"] > now.isoformat() else now
+            until = (base + timedelta(days=vip_days)).isoformat()
+            await db.execute("UPDATE users SET vip_until=? WHERE user_id=?", (until, message.from_user.id))
+            await db.execute("""INSERT INTO vip_payments(user_id,charge_id,stars,days,expires_at)
+                VALUES(?,?,?,?,?)""",
+                (message.from_user.id, payment.telegram_payment_charge_id, stars, vip_days, until))
+            await db.execute("INSERT OR IGNORE INTO user_achievements(user_id,achievement) VALUES(?, 'vip_member')",
+                             (message.from_user.id,))
+            if vip_days >= 90:
+                await db.execute("INSERT OR IGNORE INTO user_achievements(user_id,achievement) VALUES(?, 'vip_90_days')",
+                                 (message.from_user.id,))
+            await db.commit()
+        await message.answer(
+            "👑 <b>BOOSTORA VIP АКТИВИРОВАН!</b>\\\\n\\\\n"
+            f"Тариф: <b>{vip_days} дней</b> · Оплачено: <b>{stars} ⭐</b>\\\\n"
+            f"Действует до: <b>{html.escape(until[:10])}</b>\\\\n\\\\n"
+            "Тебе доступны +50% к ежедневному бонусу, +25% XP, VIP-достижения, "
+            "отдельный рейтинг и приоритетная поддержка.",
+            parse_mode="HTML", reply_markup=main_keyboard())
+        if ADMIN_ID:
+            try:
+                await bot.send_message(ADMIN_ID,
+                    f"👑 Продан BOOSTORA VIP: {stars} ⭐ · {vip_days} дней · пользователь <code>{message.from_user.id}</code>.",
+                    parse_mode="HTML")
+            except Exception:
+                log.exception("Failed to notify admin about VIP purchase")
+        return
+
     payload_stars = parse_topup_invoice(payment.invoice_payload)
     boost = STAR_PACKAGES.get(stars)
     if not boost or payload_stars != stars or payment.currency != "XTR":
