@@ -1299,7 +1299,7 @@ async def redeem_promo_code(user_id, raw_code):
 async def show_promo_result(message, status, amount=0):
     if status == "success":
         await message.answer(
-            f"🎉 <b>Промокод активирован!</b>\\nНа баланс начислено <b>+{amount:,} BOOST</b>.",
+            f"🎉 <b>Промокод активирован!</b>\nНа баланс начислено <b>+{amount:,} BOOST</b>.",
             parse_mode="HTML", reply_markup=main_reply_keyboard()
         )
     elif status == "already":
@@ -1317,8 +1317,8 @@ async def promo_menu_handler(callback: CallbackQuery):
     promo_waiters.add(callback.from_user.id)
     await safe_edit(
         callback.message,
-        "🎟 <b>ПРОМОКОДЫ BOOSTORA</b>\\n\\n"
-        "Введи код из канала <a href=\\"https://t.me/BOOSTORANEWS\\">BOOSTORA News</a>.\\n"
+        "🎟 <b>ПРОМОКОДЫ BOOSTORA</b>\n\n"
+        "Введи код из канала <a href=\"https://t.me/BOOSTORANEWS\">BOOSTORA News</a>.\n"
         "🎁 Некоторые коды дают бонус только первому активировавшему — не откладывай!",
         main_keyboard()
     )
@@ -4705,7 +4705,7 @@ async def reserve_news_publication(slot):
         )).fetchone()
         if existing and existing["status"] == "published":
             await db.rollback()
-            return None
+            return False, None
         if existing and existing["status"] in ("sending", "failed"):
             recent = await (await db.execute(
                 "SELECT (julianday('now')-julianday(?))*86400 < 300 AS recent",
@@ -4713,7 +4713,7 @@ async def reserve_news_publication(slot):
             )).fetchone()
             if recent and recent["recent"]:
                 await db.rollback()
-                return None
+                return False, None
 
         daily = await (await db.execute(
             "SELECT code,announced_slot FROM news_daily_promos WHERE promo_date=?",
@@ -4759,7 +4759,7 @@ async def reserve_news_publication(slot):
             (slot_key,announce_code)
         )
         await db.commit()
-    return announce_code
+    return True, announce_code
 
 
 async def mark_news_published(slot):
@@ -4820,8 +4820,8 @@ async def news_publisher_loop(bot: Bot):
                     log.exception("Cannot verify BOOSTORA News channel permissions")
             if channel_ready:
                 slot = news_slot_for(now)
-                promo_code = await reserve_news_publication(slot)
-                if promo_code is not None or await news_slot_is_pending(slot):
+                should_send, promo_code = await reserve_news_publication(slot)
+                if should_send:
                     caption = news_caption(slot, promo_code)
                     seed = slot.toordinal() * 24 + slot.hour
                     photo = make_news_image(seed)
@@ -4846,14 +4846,6 @@ async def news_publisher_loop(bot: Bot):
                 log.exception("Could not mark BOOSTORA News slot as failed")
         await asyncio.sleep(60)
 
-
-async def news_slot_is_pending(slot):
-    slot_key = slot.strftime("%Y-%m-%dT%H:%M%z")
-    async with db_connect() as db:
-        row = await (await db.execute(
-            "SELECT status FROM news_publications WHERE slot_key=?", (slot_key,)
-        )).fetchone()
-    return bool(row and row["status"] == "sending")
 
 
 
