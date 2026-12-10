@@ -21,7 +21,9 @@ jobs:
         run: |
           python - <<'PY'
           from aiogram import Bot
+          import main
           assert hasattr(Bot, "get_user_chat_boosts")
           assert hasattr(Bot, "copy_message")
-          print("Telegram task API methods available")
+          assert "message_reaction" in main.dp.resolve_used_update_types()
+          print("Telegram task API methods and registered reaction updates available")
           PY
