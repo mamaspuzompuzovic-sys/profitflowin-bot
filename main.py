@@ -198,7 +198,11 @@ class SecurityMiddleware(BaseMiddleware):
                             "SELECT 1 FROM support_threads WHERE user_id=? AND status='open' LIMIT 1",
                             (user.id,)
                         )).fetchone())
-            allowed_message = (event.text or "").strip().lower().startswith("/start") or support_session
+            async with db_connect() as db:
+                accepted = bool(await (await db.execute(
+                    "SELECT 1 FROM user_consents WHERE user_id=?", (user.id,)
+                )).fetchone())
+            allowed_message = (event.text or "").strip().lower().startswith("/start") or support_session or accepted
             if not allowed_message:
                 await event.answer("🔒 Сначала ознакомься с правилами и политикой конфиденциальности через /start.")
                 return None
@@ -634,7 +638,7 @@ async def start_handler(message: Message):
         "✨ <b>BOOSTORA</b>\nПлатформа заданий и вознаграждений.\n\n"
         "Выполняй задания, получай BOOST или создавай собственные.\n"
         "BOOST — внутренняя валюта, не реальные деньги.",
-        reply_markup=main_reply_keyboard(), parse_mode="HTML")
+        reply_markup=(admin_reply_keyboard() if is_admin(message.from_user.id) else main_reply_keyboard()), parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "home")
@@ -1226,7 +1230,8 @@ async def reply_menu_router(message: Message, bot: Bot):
     if label == "🏠 Главное меню":
         if is_admin(uid):
             await message.answer("🛡 <b>Панель владельца</b>\nВыбери нужный раздел или продолжай отвечать на обращение.", reply_markup=admin_reply_keyboard(), parse_mode="HTML")
-        await message.answer("✨ <b>BOOSTORA</b>\nВыбери раздел в меню ниже.", reply_markup=main_reply_keyboard(), parse_mode="HTML")
+        else:
+            await message.answer("✨ <b>BOOSTORA</b>\nВыбери раздел в меню ниже.", reply_markup=main_reply_keyboard(), parse_mode="HTML")
     elif label == "👤 Профиль":
         user = await get_user(uid)
         if user:
@@ -2596,6 +2601,7 @@ async def admin_handler(message: Message):
          InlineKeyboardButton(text="💳 Платежи", callback_data="admin_open_payments")],
         [InlineKeyboardButton(text="📒 Проверить журнал", callback_data="admin_ledger_prompt")],
     ])
+    await message.answer("⌨️ <b>Панель владельца BOOSTORA</b>", reply_markup=admin_reply_keyboard(), parse_mode="HTML")
     await message.answer(
         "🛡 <b>BOOSTORA ADMIN</b>\n\n"
         f"Пользователей: {users['n']}\nЗаданий: {tasks['n']}\n"
