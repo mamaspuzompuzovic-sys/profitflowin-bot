@@ -2807,29 +2807,50 @@ async def task_owner_repeat_handler(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "tasks")
 async def tasks_handler(callback: CallbackQuery):
-    async with db_connect() as db:
-        tasks = await (await db.execute("""SELECT t.*,
-            (SELECT COUNT(*) FROM claims c WHERE c.task_id=t.id AND c.status IN ('claimed','submitted')) AS pending
-            FROM tasks t WHERE t.status='active' AND t.completed<t.quantity
-            ORDER BY t.id DESC LIMIT 10""")).fetchall()
-    if not tasks:
-        await safe_edit(callback.message, "📋 Сейчас активных заданий нет.", main_keyboard())
-        await callback.answer()
+    rows = [
+        [InlineKeyboardButton(text="➕ Подписки", callback_data="tasks_kind_subscription"),
+         InlineKeyboardButton(text="👁 Просмотры", callback_data="tasks_kind_views")],
+        [InlineKeyboardButton(text="👍 Реакции", callback_data="tasks_kind_reaction"),
+         InlineKeyboardButton(text="👥 Группы", callback_data="tasks_kind_group")],
+        [InlineKeyboardButton(text="🤖 Боты", callback_data="tasks_kind_bot"),
+         InlineKeyboardButton(text="🚀 Boost", callback_data="tasks_kind_boost")],
+        [InlineKeyboardButton(text="📋 Все задания", callback_data="tasks_kind_all")],
+        [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="home")]
+    ]
+    await safe_edit(callback.message, "📋 <b>КАТЕГОРИИ ЗАДАНИЙ</b>\n\nВыбери тип, который хочешь выполнить.", InlineKeyboardMarkup(inline_keyboard=rows))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("tasks_kind_"))
+async def tasks_kind_handler(callback: CallbackQuery):
+    kind = callback.data.removeprefix("tasks_kind_")
+    if kind not in (*MIN_REWARD.keys(), "all"):
+        await callback.answer("Неизвестная категория.", show_alert=True)
         return
+    where = "t.status='active' AND t.completed<t.quantity"
+    params = ()
+    if kind != "all":
+        where += " AND t.kind=?"
+        params = (kind,)
+    async with db_connect() as db:
+        tasks = await (await db.execute(f"""SELECT t.*,
+            (SELECT COUNT(*) FROM claims c WHERE c.task_id=t.id AND c.status IN ('claimed','submitted')) AS pending
+            FROM tasks t WHERE {where} ORDER BY t.id DESC LIMIT 20""", params)).fetchall()
     rows = []
     for task in tasks:
         free = max(0, task["quantity"] - task["completed"] - task["pending"])
-        if free:
-            kind = "👍" if task["kind"] == "reaction" else "➕"
+        if free and task["owner_id"] != callback.from_user.id:
             rows.append([InlineKeyboardButton(
-                text=f"#{task['id']} {kind} · {task['reward']:,} BOOST · мест {free}",
+                text=f"#{task['id']} {TASK_KIND_SHORT.get(task['kind'],'📌')} · {task['reward']:,} BOOST · мест {free}",
                 callback_data=f"task_open_{task['id']}")])
-    rows.append([InlineKeyboardButton(text="⬅️ Главное меню", callback_data="home")])
-    await safe_edit(
-        callback.message,
-        "📋 <b>АКТИВНЫЕ ЗАДАНИЯ</b>\n\n"
-        "Выбери задание — подробности и дальнейшие действия появятся здесь.",
-        InlineKeyboardMarkup(inline_keyboard=rows))
+    if not rows:
+        await safe_edit(callback.message, f"📋 В категории «{TASK_KIND_LABELS.get(kind, 'Все задания')}» пока нет свободных заданий.",
+                        InlineKeyboardMarkup(inline_keyboard=[
+                            [InlineKeyboardButton(text="⬅️ Категории", callback_data="tasks")]]))
+    else:
+        rows.append([InlineKeyboardButton(text="⬅️ Категории", callback_data="tasks")])
+        await safe_edit(callback.message, f"📋 <b>{TASK_KIND_LABELS.get(kind, 'ВСЕ ЗАДАНИЯ').upper()}</b>\n\nВыбери задание:",
+                        InlineKeyboardMarkup(inline_keyboard=rows))
     await callback.answer()
 
 
@@ -2912,28 +2933,62 @@ async def claim_handler(callback: CallbackQuery):
             [InlineKeyboardButton(text="✅ Проверить подписку", callback_data=f"task_sub_verify_{task_id}")],
             [InlineKeyboardButton(text="✖️ Отказаться", callback_data=f"task_claim_cancel_{task_id}")]
         ])
-        await safe_edit(
-            callback.message,
-            f"➕ <b>ЗАДАНИЕ #{task_id} · ПОДПИСКА</b>\n\n"
-            "1. Открой канал и подпишись.\n"
-            "2. Вернись сюда.\n"
-            "3. Нажми «Проверить подписку».\n\n"
-            "BOOSTORA проверит подписку через Telegram автоматически. Скриншот не нужен.",
-            kb)
-    else:
+        await safe_edit(callback.message,
+            f"➕ <b>ЗАДАНИЕ #{task_id} · ПОДПИСКА</b>\n\n1. Подпишись на канал.\n2. Нажми проверку.\n"
+            "BOOSTORA автоматически проверит членство через Telegram.", kb)
+    elif task["kind"] in ("group", "boost"):
+        verify_prefix = "task_group_verify" if task["kind"] == "group" else "task_boost_verify"
+        action = "вступи в группу" if task["kind"] == "group" else "установи Boost этому чату"
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🔗 Открыть публикацию", url=task["link"])],
+            [InlineKeyboardButton(text="🔗 Открыть Telegram", url=task["link"])],
+            [InlineKeyboardButton(text="✅ Проверить автоматически", callback_data=f"{verify_prefix}_{task_id}")],
             [InlineKeyboardButton(text="✖️ Отказаться", callback_data=f"task_claim_cancel_{task_id}")]
         ])
-        await safe_edit(
-            callback.message,
-            f"👍 <b>ЗАДАНИЕ #{task_id} · РЕАКЦИЯ</b>\n\n"
-            "1. Открой публикацию.\n"
-            "2. Поставь указанную реакцию.\n"
-            "3. Вернись в этот чат и отправь <b>скриншот как фото</b>.\n\n"
-            f"Если заданий несколько, добавь в подпись к фото номер <code>#{task_id}</code>. "
-            "Доказательство поступит владельцу задания на проверку.",
-            kb)
+        await safe_edit(callback.message,
+            f"📌 <b>ЗАДАНИЕ #{task_id}</b>\n\n1. Открой ссылку и {action}.\n2. Вернись сюда и нажми проверку.\n"
+            "Проверка выполняется средствами Telegram, скриншот не нужен.", kb)
+    elif task["kind"] == "views":
+        try:
+            match = re.fullmatch(r"https?://(?:www\.)?t\.me/([A-Za-z0-9_]{5,})/(\d+)/?", task["link"])
+            if not match:
+                raise ValueError("Некорректная ссылка на пост.")
+            source = await bot.get_chat("@" + match.group(1))
+            await bot.copy_message(user_id, source.id, int(match.group(2)))
+        except Exception:
+            log.exception("Could not copy view task post task_id=%s", task_id)
+            async with db_connect() as db:
+                await db.execute("UPDATE claims SET status='cancelled' WHERE task_id=? AND worker_id=? AND status='claimed'",
+                                 (task_id, user_id))
+                await db.commit()
+            await callback.answer("Не удалось отправить публикацию. Задание не засчитано.", show_alert=True)
+            return
+        sent_at = int(time.time())
+        async with db_connect() as db:
+            await db.execute("UPDATE claims SET proof=? WHERE task_id=? AND worker_id=? AND status='claimed'",
+                             (f"view_sent:{sent_at}", task_id, user_id))
+            await db.commit()
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Я посмотрел(а), продолжить", callback_data=f"task_view_done_{task_id}")],
+            [InlineKeyboardButton(text="✖️ Отказаться", callback_data=f"task_claim_cancel_{task_id}")]
+        ])
+        await safe_edit(callback.message,
+            f"👁 <b>ЗАДАНИЕ #{task_id} · ПРОСМОТР</b>\n\nПубликация отправлена отдельным сообщением выше. "
+            "Ознакомься с ней и подтверди выполнение.\n\n"
+            "Важно: Telegram не сообщает боту отметку о прочтении. Это подтверждение пользователя, а не техническая проверка чтения.", kb)
+    else:
+        is_bot_task = task["kind"] == "bot"
+        title = "🤖 ЗАПУСК БОТА" if is_bot_task else "👍 РЕАКЦИЯ"
+        instruction = ("1. Открой стороннего бота и нажми Start.\n2. Пройди капчу/проверки, если появятся.\n"
+                       "3. Отправь сюда скриншот результата как фото; владелец задания проверит его."
+                       if is_bot_task else
+                       "1. Открой публикацию и поставь реакцию.\n2. Отправь сюда скриншот как фото; владелец задания проверит его.")
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔗 Открыть ссылку", url=task["link"])],
+            [InlineKeyboardButton(text="✖️ Отказаться", callback_data=f"task_claim_cancel_{task_id}")]
+        ])
+        await safe_edit(callback.message,
+            f"{title} <b>· ЗАДАНИЕ #{task_id}</b>\n\n{instruction}\n\n"
+            f"Добавь номер <code>#{task_id}</code> в подпись к фото.", kb)
     await callback.answer("Задание принято!")
 
 
