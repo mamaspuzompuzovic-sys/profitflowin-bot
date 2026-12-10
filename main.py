@@ -325,15 +325,21 @@ async def successful_payment_handler(message: Message, bot: Bot):
                             f"Пополнение за {stars} Telegram Stars",
                             payment.telegram_payment_charge_id)
         referrer = user["referrer"] if user and not user["referral_paid"] else None
-        referral_bonus = int(boost * REFERRAL_RATE) if referrer else 0
+        referral_bonus = 0
         if referrer:
-            await db.execute("UPDATE users SET referral_paid=1 WHERE user_id=?", (message.from_user.id,))
-        if referral_bonus:
-            await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?",
-                             (referral_bonus, referrer))
-            await record_ledger(db, referrer, referral_bonus, "referral_bonus",
-                                f"Реферальный бонус за пополнение пользователя {message.from_user.id}",
-                                payment.telegram_payment_charge_id)
+            # Mark the first top-up as consumed even if the inviter account no longer exists.
+            await db.execute("UPDATE users SET referral_paid=1 WHERE user_id=?",
+                             (message.from_user.id,))
+            inviter = await (await db.execute(
+                "SELECT user_id FROM users WHERE user_id=?", (referrer,)
+            )).fetchone()
+            if inviter:
+                referral_bonus = int(boost * REFERRAL_RATE)
+                await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?",
+                                 (referral_bonus, referrer))
+                await record_ledger(db, referrer, referral_bonus, "referral_bonus",
+                                    f"Реферальный бонус за пополнение пользователя {message.from_user.id}",
+                                    payment.telegram_payment_charge_id)
         await db.commit()
     await message.answer(
         f"✅ <b>ПЛАТЁЖ УСПЕШЕН</b>\nНачислено: <b>{boost:,} BOOST</b>",
