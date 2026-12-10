@@ -1,0 +1,32 @@
+name: BOOSTORA validation
+
+on:
+  push:
+    branches:
+      - boostora-growth-system
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Compile bot
+        run: python -m py_compile main.py
+      - name: Initialize SQLite schema
+        env:
+          DB_PATH: /tmp/boostora-ci.sqlite3
+        run: |
+          python - <<'PY'
+          import asyncio
+          import main
+          asyncio.run(main.init_db())
+          print("SQLite schema initialized successfully")
+          PY
