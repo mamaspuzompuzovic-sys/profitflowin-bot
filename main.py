@@ -49,6 +49,12 @@ VIP_PACKAGES = {7: 50, 30: 150, 90: 400, 180: 700, 365: 1_200}
 VIP_DAILY_BONUS = 0.50
 VIP_XP_BONUS = 0.25
 VIP_REMINDER_DAYS = 3
+REFERRAL_SIGNUP_REWARD = 2_000
+REFERRAL_FIRST_TASK_REWARD = 2_000
+REFERRAL_MILESTONES = {5: 13_000, 10: 25_000}
+WELCOME_SIGNUP_REWARD = 500
+WELCOME_FIRST_TASK_REWARD = 500
+REFERRAL_WEEKLY_REWARDS = (10_000, 5_000, 2_500)
 TERMS_VERSION = "2026-12-10-v2"
 PRIVACY_VERSION = "2026-12-10-v2"
 
@@ -390,6 +396,14 @@ async def init_db():
         await db.execute("""CREATE TABLE IF NOT EXISTS user_achievements (
             user_id INTEGER NOT NULL, achievement TEXT NOT NULL,
             awarded_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(user_id,achievement))""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS growth_reward_events (
+            event_key TEXT PRIMARY KEY, recipient_id INTEGER NOT NULL,
+            referrer_id INTEGER, referred_id INTEGER,
+            reward_type TEXT NOT NULL, amount INTEGER NOT NULL,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )""")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_growth_referrals ON growth_reward_events(referrer_id,reward_type,created_at)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_growth_recipient ON growth_reward_events(recipient_id,created_at)")
         await db.execute("""CREATE TABLE IF NOT EXISTS channel_campaigns (
             id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL,
             channel_id INTEGER NOT NULL, channel_title TEXT NOT NULL, channel_link TEXT NOT NULL,
@@ -422,6 +436,89 @@ async def record_ledger(db, user_id, amount, operation, description="", referenc
         VALUES (?, ?, ?, ?, ?, ?)""",
         (user_id, amount, balance["balance"], operation, description, reference))
     return cursor.lastrowid
+
+
+async def credit_growth_reward(db, recipient_id, event_key, reward_type, amount,
+                               description, referrer_id=None, referred_id=None):
+    recipient = await (await db.execute(
+        "SELECT banned FROM users WHERE user_id=?", (recipient_id,)
+    )).fetchone()
+    if not recipient or recipient["banned"]:
+        return False
+    cur = await db.execute("""INSERT OR IGNORE INTO growth_reward_events
+        (event_key,recipient_id,referrer_id,referred_id,reward_type,amount)
+        VALUES(?,?,?,?,?,?)""",
+        (event_key, recipient_id, referrer_id, referred_id, reward_type, amount))
+    if cur.rowcount != 1:
+        return False
+    await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?",
+                     (amount, recipient_id))
+    await record_ledger(db, recipient_id, amount, reward_type, description, event_key)
+    return True
+
+
+async def mark_user_first_task(db, user_id):
+    """Award launch welcome bonus and referral activation rewards once per new user."""
+    user = await (await db.execute(
+        "SELECT referrer,banned FROM users WHERE user_id=?", (user_id,)
+    )).fetchone()
+    if not user or user["banned"]:
+        return []
+    signup = await (await db.execute(
+        "SELECT 1 FROM growth_reward_events WHERE event_key=?",
+        (f"welcome_signup:{user_id}",)
+    )).fetchone()
+    if not signup:
+        return []
+
+    notifications = []
+    if await credit_growth_reward(
+        db, user_id, f"welcome_first_task:{user_id}", "welcome_first_task",
+        WELCOME_FIRST_TASK_REWARD, "Бонус новичка за первое выполненное задание",
+        referred_id=user_id
+    ):
+        notifications.append((user_id, WELCOME_FIRST_TASK_REWARD,
+                              "🎯 Бонус за первое задание"))
+
+    referrer_id = user["referrer"]
+    if not referrer_id:
+        return notifications
+    invited = await (await db.execute(
+        "SELECT 1 FROM growth_reward_events WHERE event_key=?",
+        (f"referral_signup:{user_id}",)
+    )).fetchone()
+    if not invited:
+        return notifications
+
+    if await credit_growth_reward(
+        db, referrer_id, f"referral_first_task:{user_id}", "referral_first_task",
+        REFERRAL_FIRST_TASK_REWARD,
+        f"Приглашённый пользователь {user_id} выполнил первое задание",
+        referrer_id=referrer_id, referred_id=user_id
+    ):
+        notifications.append((referrer_id, REFERRAL_FIRST_TASK_REWARD,
+                              "✅ Твой друг выполнил первое задание"))
+
+    active = await (await db.execute(
+        "SELECT COUNT(*) AS n FROM growth_reward_events "
+        "WHERE referrer_id=? AND reward_type='referral_first_task'",
+        (referrer_id,)
+    )).fetchone()
+    for milestone, amount in REFERRAL_MILESTONES.items():
+        if active["n"] >= milestone:
+            if await credit_growth_reward(
+                db, referrer_id, f"referral_milestone:{referrer_id}:{milestone}",
+                "referral_milestone", amount,
+                f"Достижение: {milestone} активных приглашённых друзей",
+                referrer_id=referrer_id
+            ):
+                await db.execute(
+                    "INSERT OR IGNORE INTO user_achievements(user_id,achievement) VALUES(?,?)",
+                    (referrer_id, f"referral_{milestone}")
+                )
+                notifications.append((referrer_id, amount,
+                                      f"🏆 Достигнуто {milestone} активных друзей"))
+    return notifications
 
 
 def xp_level(total_xp):
@@ -493,12 +590,43 @@ async def get_user(user_id):
 
 async def register_user(user_id, username=None, first_name=None, referrer=None):
     async with db_connect() as db:
-        await db.execute("""INSERT OR IGNORE INTO users
+        await db.execute("BEGIN IMMEDIATE")
+        valid_referrer = None
+        if referrer and referrer != user_id:
+            inviter = await (await db.execute(
+                "SELECT user_id FROM users WHERE user_id=? AND banned=0", (referrer,)
+            )).fetchone()
+            if inviter:
+                valid_referrer = referrer
+        cur = await db.execute("""INSERT OR IGNORE INTO users
             (user_id, username, first_name, referrer) VALUES (?, ?, ?, ?)""",
-            (user_id, username, first_name, referrer))
+            (user_id, username, first_name, valid_referrer))
+        is_new = cur.rowcount == 1
         await db.execute("UPDATE users SET username=?, first_name=? WHERE user_id=?",
                          (username, first_name, user_id))
+        welcome_reward = 0
+        inviter_reward = 0
+        if is_new:
+            if await credit_growth_reward(
+                db, user_id, f"welcome_signup:{user_id}", "welcome_signup",
+                WELCOME_SIGNUP_REWARD, "Стартовый бонус нового пользователя",
+                referred_id=user_id
+            ):
+                welcome_reward = WELCOME_SIGNUP_REWARD
+            if valid_referrer and await credit_growth_reward(
+                db, valid_referrer, f"referral_signup:{user_id}", "referral_signup",
+                REFERRAL_SIGNUP_REWARD,
+                f"Новый пользователь {user_id} зарегистрировался по твоей ссылке",
+                referrer_id=valid_referrer, referred_id=user_id
+            ):
+                inviter_reward = REFERRAL_SIGNUP_REWARD
         await db.commit()
+        return {
+            "is_new": is_new,
+            "referrer": valid_referrer if is_new else None,
+            "welcome_reward": welcome_reward,
+            "inviter_reward": inviter_reward,
+        }
 
 
 async def is_banned(user_id):
@@ -708,20 +836,35 @@ async def start_handler(message: Message):
             candidate = int(payload[4:])
             if candidate != message.from_user.id:
                 referrer = candidate
-    await register_user(message.from_user.id, message.from_user.username,
-                        message.from_user.first_name, referrer)
+    registration = await register_user(message.from_user.id, message.from_user.username,
+                                        message.from_user.first_name, referrer)
+    if registration["inviter_reward"] and registration["referrer"]:
+        try:
+            await message.bot.send_message(
+                registration["referrer"],
+                f"🎉 По твоей ссылке зарегистрировался новый участник! Начислено "
+                f"<b>+{registration['inviter_reward']:,} BOOST</b>.",
+                parse_mode="HTML"
+            )
+        except Exception:
+            log.info("Referral signup notification could not be delivered")
+    welcome_note = (
+        f"\n\n🎁 Бонус новичка: <b>+{registration['welcome_reward']:,} BOOST</b> уже на балансе!"
+        if registration["welcome_reward"] else ""
+    )
     if await is_banned(message.from_user.id):
         await message.answer("⛔ Доступ к BOOSTORA ограничен.")
         return
     if not await has_current_consent(message.from_user.id):
-        await message.answer(consent_screen_text(), reply_markup=consent_keyboard(), parse_mode="HTML")
+        await message.answer(consent_screen_text() + welcome_note,
+                             reply_markup=consent_keyboard(), parse_mode="HTML")
         return
     if is_admin(message.from_user.id):
         await message.answer("🛡 <b>Панель владельца BOOSTORA</b>\nИспользуй кнопки меню ниже.", reply_markup=admin_reply_keyboard(), parse_mode="HTML")
     await message.answer(
         "✨ <b>BOOSTORA</b>\nПлатформа заданий и вознаграждений.\n\n"
         "Выполняй задания, получай BOOST или создавай собственные.\n"
-        "BOOST — внутренняя валюта, не реальные деньги.",
+        "BOOST — внутренняя валюта, не реальные деньги." + welcome_note,
         reply_markup=(admin_reply_keyboard() if is_admin(message.from_user.id) else main_reply_keyboard()), parse_mode="HTML")
 
 
@@ -2682,6 +2825,7 @@ async def task_subscription_verify_handler(callback: CallbackQuery, bot: Bot):
                          (completed, remaining, status, task_id))
         await db.execute("UPDATE claims SET status='approved',reviewed_at=CURRENT_TIMESTAMP WHERE id=?",
                          (claim["id"],))
+        referral_notifications = await mark_user_first_task(db, worker_id)
         await db.commit()
     await safe_edit(callback.message,
         f"✅ <b>ПОДПИСКА ПОДТВЕРЖДЕНА</b>\n\nНачислено: <b>+{task['reward']:,} BOOST</b>",
