@@ -462,7 +462,9 @@ async def help_handler(callback: CallbackQuery):
         "/task — создать задание\n/cancel_task ID — отменить задание и вернуть остаток\n"
         "/proof — отправить подтверждение\n"
         "/promo — активировать промокод\n"
-        "/ledger — история операций\n\n"
+        "/ledger — история операций\n"
+        "/withdraw СУММА — заявка на вывод BOOST\n"
+        "/cancel_withdraw ID — отменить заявку\n\n"
         "Выбирай задания в разделе «Задания», выполняй их "
         "и отправляй доказательство владельцу.",
         parse_mode="HTML"
