@@ -1449,7 +1449,7 @@ async def admin_handler(message: Message):
         f"⏳ На проверке: {pending_count}\n"
         f"💎 Балансы: {balance_sum:,} BOOST\n"
         f"⭐ Платежей Stars: {payments_count}\n\n"
-        "Создать промокод: <code>/makepromo CODE AMOUNT USES</code>\\nЗаявки на вывод: <code>/withdrawals</code>",
+        "Создать промокод: <code>/makepromo CODE AMOUNT USES</code>\nЗаявки на вывод: <code>/withdrawals</code>",
         parse_mode="HTML"
     )
 
