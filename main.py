@@ -934,7 +934,7 @@ async def task_wizard_kind(callback: CallbackQuery):
         await db.commit()
     await safe_edit(callback.message,
         "🔗 <b>ШАГ 2/5 · ССЫЛКА</b>\n\n"
-        "Отправь ссылку на публикацию или канал (https://t.me/...).",
+        "Отправь ссылку на публикацию или канал (https://t.me/...). Для подписки сначала добавь BOOSTORA администратором канала — так Telegram сможет автоматически проверять участников.",
         InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="✖️ Отмена", callback_data="tw_cancel")]]))
     await callback.answer()
