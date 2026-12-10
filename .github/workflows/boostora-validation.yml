@@ -32,3 +32,5 @@ jobs:
           PY
 
 # Re-run validation against the complete loyalty and achievements implementation.
+
+# Include compatibility migration coverage.
