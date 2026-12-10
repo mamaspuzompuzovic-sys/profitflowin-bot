@@ -45,6 +45,9 @@ STAR_PACKAGES = {stars: stars * 1_550 for stars in (
 MIN_REWARD = {"reaction": 750, "subscription": 900}
 MAX_TASKS_PER_USER = 20
 MAX_TASK_QUANTITY = 1000
+VIP_PACKAGES = {7: 50, 30: 150, 90: 400, 180: 700, 365: 1_200}
+VIP_XP_BONUS = 0.25
+VIP_REMINDER_DAYS = 3
 TERMS_VERSION = "2026-12-10-v2"
 PRIVACY_VERSION = "2026-12-10-v2"
 
@@ -281,6 +284,18 @@ async def init_db():
             boost_reversed INTEGER NOT NULL, referral_reversed INTEGER NOT NULL DEFAULT 0,
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
         )""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS vip_payments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+            charge_id TEXT NOT NULL UNIQUE, stars INTEGER NOT NULL,
+            days INTEGER NOT NULL, expires_at TEXT NOT NULL,
+            refunded INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS vip_reminders (
+            user_id INTEGER NOT NULL, vip_until TEXT NOT NULL,
+            sent_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY(user_id, vip_until)
+        )""")
         await db.execute("""CREATE TABLE IF NOT EXISTS boost_ledger (
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
             amount INTEGER NOT NULL, balance_after INTEGER NOT NULL,
@@ -415,10 +430,12 @@ def xp_level(total_xp):
 async def award_xp(db, user_id, amount, reason):
     if amount <= 0:
         return None
-    row = await (await db.execute("SELECT xp,level FROM users WHERE user_id=?", (user_id,))).fetchone()
+    row = await (await db.execute("SELECT xp,level,vip_until FROM users WHERE user_id=?", (user_id,))).fetchone()
     if not row:
         return None
-    new_xp = row["xp"] + int(amount)
+    vip = bool(row["vip_until"] and row["vip_until"] > datetime.now(timezone.utc).isoformat())
+    effective_amount = math.ceil(int(amount) * (1 + VIP_XP_BONUS)) if vip else int(amount)
+    new_xp = row["xp"] + effective_amount
     new_level = xp_level(new_xp)
     await db.execute("UPDATE users SET xp=?,level=? WHERE user_id=?", (new_xp,new_level,user_id))
     milestones = {2:"level_2",5:"level_5",10:"level_10",20:"level_20",30:"level_30"}
@@ -500,6 +517,7 @@ def main_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="👤 Профиль", callback_data="profile"),
          InlineKeyboardButton(text="💎 Пополнить", callback_data="topup")],
+        [InlineKeyboardButton(text="👑 BOOSTORA VIP", callback_data="vip")],
         [InlineKeyboardButton(text="🎁 Ежедневный бонус", callback_data="daily"),
          InlineKeyboardButton(text="🏆 Рейтинг", callback_data="leaderboard")],
         [InlineKeyboardButton(text="📋 Задания", callback_data="tasks"),
@@ -519,6 +537,7 @@ def main_reply_keyboard():
             [KeyboardButton(text="📋 Задания"), KeyboardButton(text="🚀 Продвижение")],
             [KeyboardButton(text="➕ Создать задание"), KeyboardButton(text="📊 Мои задания")],
             [KeyboardButton(text="👤 Профиль"), KeyboardButton(text="💎 Пополнить")],
+            [KeyboardButton(text="👑 Купить VIP")],
             [KeyboardButton(text="🎁 Ежедневный бонус"), KeyboardButton(text="🏆 Рейтинг")],
             [KeyboardButton(text="🎟 Промокод"), KeyboardButton(text="📈 Статистика")],
             [KeyboardButton(text="🏅 Достижения")],
@@ -569,6 +588,17 @@ def parse_topup_invoice(payload):
     return stars if stars in STAR_PACKAGES else None
 
 
+def parse_vip_invoice(payload):
+    if not isinstance(payload, str):
+        return None
+    parts = payload.split("_")
+    if len(parts) != 3 or parts[:2] != ["boostora", "vip"]:
+        return None
+    try:
+        days = int(parts[2])
+    except (TypeError, ValueError):
+        return None
+    return days if days in VIP_PACKAGES else None
 
 
 async def has_current_consent(user_id):
