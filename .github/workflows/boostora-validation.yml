@@ -5,6 +5,7 @@ on:
     branches:
       - boostora-growth-system
       - boostora-vip-subscriptions
+      - boostora-referral-growth
   pull_request:
     branches:
       - main
@@ -30,6 +31,49 @@ jobs:
           import main
           asyncio.run(main.init_db())
           print("SQLite schema initialized successfully")
+          PY
+      - name: Test referral reward idempotency and milestones
+        env:
+          DB_PATH: /tmp/boostora-ci.sqlite3
+        run: |
+          python - <<'PY'
+          import asyncio
+          import main
+
+          async def run():
+              await main.init_db()
+              inviter = 700000001
+              await main.register_user(inviter, "inviter", "Inviter")
+              for index in range(10):
+                  invitee = 700000100 + index
+                  await main.register_user(invitee, f"friend{index}", "Friend", inviter)
+                  async with main.db_connect() as db:
+                      await db.execute("BEGIN IMMEDIATE")
+                      result = await main.activate_new_user_rewards(db, invitee)
+                      notices = await main.mark_user_first_task(db, invitee)
+                      await db.commit()
+                  assert result["welcome_reward"] == 500
+                  assert result["inviter_reward"] == 2000
+                  assert notices
+              async with main.db_connect() as db:
+                  inviter_row = await (await db.execute(
+                      "SELECT balance FROM users WHERE user_id=?", (inviter,)
+                  )).fetchone()
+                  friend_row = await (await db.execute(
+                      "SELECT balance FROM users WHERE user_id=?", (700000100,)
+                  )).fetchone()
+                  duplicate = await main.mark_user_first_task(db, 700000100)
+                  assert not duplicate
+                  assert inviter_row["balance"] == 78000
+                  assert friend_row["balance"] == 1000
+                  rewards = await (await db.execute(
+                      "SELECT COUNT(*) AS n FROM growth_reward_events WHERE referrer_id=? AND reward_type='referral_first_task'",
+                      (inviter,)
+                  )).fetchone()
+                  assert rewards["n"] == 10
+              print("Referral signup, first-task, milestone and idempotency checks passed")
+
+          asyncio.run(run())
           PY
 
 # Re-run validation against the complete loyalty and achievements implementation.
