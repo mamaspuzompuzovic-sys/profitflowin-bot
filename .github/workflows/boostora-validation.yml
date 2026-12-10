@@ -147,14 +147,21 @@ jobs:
                   assert expired is None
                   assert still_active == (inviter, 50)
 
-                  extra = 710000200
-                  await main.register_user(extra, "extra", "Extra friend", inviter)
-                  await main.activate_new_user_rewards(db, extra)
-                  await main.mark_user_first_task(db, extra)
+                  await db.commit()
+
+              extra = 710000200
+              await main.register_user(extra, "extra", "Extra friend", inviter)
+              async with main.db_connect() as extra_db:
+                  await extra_db.execute("BEGIN IMMEDIATE")
+                  await main.activate_new_user_rewards(extra_db, extra)
+                  await main.mark_user_first_task(extra_db, extra)
                   assert await main.apply_referral_partner_commission(
-                      db, extra, 1000, "eleventh-friend-task"
+                      extra_db, extra, 1000, "eleventh-friend-task"
                   ) is None
-                  total = await (await db.execute(
+                  await extra_db.commit()
+
+              async with main.db_connect() as verify_db:
+                  total = await (await verify_db.execute(
                       "SELECT balance FROM users WHERE user_id=?", (inviter,)
                   )).fetchone()
                   assert total["balance"] == 82145
