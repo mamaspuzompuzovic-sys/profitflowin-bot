@@ -273,6 +273,7 @@ async def init_db():
             kind TEXT NOT NULL, link TEXT NOT NULL, reward INTEGER NOT NULL,
             quantity INTEGER NOT NULL, completed INTEGER NOT NULL DEFAULT 0,
             remaining_budget INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+            reaction_mode TEXT NOT NULL DEFAULT 'legacy_auto', reaction_sample_file_id TEXT,
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
         )""")
         await db.execute("""CREATE TABLE IF NOT EXISTS claims (
@@ -283,7 +284,8 @@ async def init_db():
         )""")
         await db.execute("""CREATE TABLE IF NOT EXISTS task_drafts (
             user_id INTEGER PRIMARY KEY, kind TEXT, link TEXT, reward INTEGER,
-            quantity INTEGER, stage TEXT NOT NULL, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            quantity INTEGER, reaction_mode TEXT, reaction_sample_file_id TEXT,
+            stage TEXT NOT NULL, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
         )""")
         await db.execute("""CREATE TABLE IF NOT EXISTS payments (
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
@@ -368,6 +370,18 @@ async def init_db():
         names = {row["name"] for row in columns}
         if "reviewed_at" not in names:
             await db.execute("ALTER TABLE claims ADD COLUMN reviewed_at TEXT")
+        task_columns = await (await db.execute("PRAGMA table_info(tasks)")).fetchall()
+        task_names = {row["name"] for row in task_columns}
+        if "reaction_mode" not in task_names:
+            await db.execute("ALTER TABLE tasks ADD COLUMN reaction_mode TEXT NOT NULL DEFAULT 'legacy_auto'")
+        if "reaction_sample_file_id" not in task_names:
+            await db.execute("ALTER TABLE tasks ADD COLUMN reaction_sample_file_id TEXT")
+        draft_columns = await (await db.execute("PRAGMA table_info(task_drafts)")).fetchall()
+        draft_names = {row["name"] for row in draft_columns}
+        if "reaction_mode" not in draft_names:
+            await db.execute("ALTER TABLE task_drafts ADD COLUMN reaction_mode TEXT")
+        if "reaction_sample_file_id" not in draft_names:
+            await db.execute("ALTER TABLE task_drafts ADD COLUMN reaction_sample_file_id TEXT")
         user_columns = await (await db.execute("PRAGMA table_info(users)")).fetchall()
         user_names = {row["name"] for row in user_columns}
         if "referral_paid" not in user_names:
@@ -1891,6 +1905,7 @@ async def create_help_handler(callback: CallbackQuery):
     async with db_connect() as db:
         await db.execute("""INSERT INTO task_drafts(user_id,stage) VALUES(?, 'type')
             ON CONFLICT(user_id) DO UPDATE SET kind=NULL,link=NULL,reward=NULL,quantity=NULL,
+            reaction_mode=NULL,reaction_sample_file_id=NULL,
             stage='type',updated_at=CURRENT_TIMESTAMP""", (callback.from_user.id,))
         await db.commit()
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -1941,7 +1956,9 @@ async def show_task_quantity_picker(message, reward):
 
 async def show_task_confirmation(message, user_id):
     draft = await get_task_draft(user_id)
-    if not draft or not draft["kind"] or not draft["link"] or not draft["reward"] or not draft["quantity"]:
+    if (not draft or not draft["kind"] or not draft["link"] or not draft["reward"] or not draft["quantity"]
+            or (draft["kind"] == "reaction" and draft["reaction_mode"] not in ("selected", "random"))
+            or (draft["kind"] == "reaction" and draft["reaction_mode"] == "selected" and not draft["reaction_sample_file_id"])):
         await message.answer("Черновик неполный. Начни создание задания заново.")
         return
     budget = draft["reward"] * draft["quantity"]
@@ -1957,6 +1974,7 @@ async def show_task_confirmation(message, user_id):
     await message.answer(
         "🧾 <b>ШАГ 5/5 · ПРОВЕРКА</b>\n\n"
         f"Тип: {TASK_KIND_LABELS.get(draft['kind'], draft['kind'])}\n"
+        f"{'Режим: ' + ('выбранная реакция (образец приложен)' if draft['reaction_mode'] == 'selected' else 'любая реакция') + chr(10) if draft['kind'] == 'reaction' else ''}"
         f"Ссылка: {html.escape(draft['link'])}\n"
         f"Награда: {draft['reward']:,} BOOST × {draft['quantity']}\n\n"
         f"Бюджет: {budget:,} BOOST\nКомиссия 10%: {fee:,} BOOST\n"
@@ -1980,7 +1998,7 @@ async def task_wizard_kind(callback: CallbackQuery):
         + {
             "subscription": "Отправь публичную ссылку на канал. BOOSTORA должен быть администратором.",
             "views": "Отправь ссылку на конкретный пост https://t.me/channel/123. BOOSTORA должен быть администратором канала, чтобы доставить копию поста исполнителю. Telegram не сообщает боту факт прочтения.",
-            "reaction": "Отправь ссылку на конкретный пост. Добавь BOOSTORA администратором канала: реакция 👍 будет засчитываться автоматически через Telegram. Если Telegram не передаст событие, можно прислать скриншот.",
+            "reaction": "Отправь ссылку на конкретный пост. Затем выбери режим реакции: конкретная (с образцом) или любая. В обоих случаях исполнитель пришлёт скриншот, который проверишь ты.",
             "group": "Отправь публичную ссылку на группу. Добавь BOOSTORA администратором для проверки вступления.",
             "bot": "Отправь ссылку на стороннего бота. Исполнитель нажмёт Start, пройдёт капчу и пришлёт скриншот.",
             "boost": "Отправь публичную ссылку на канал или группу. Добавь BOOSTORA администратором для проверки Boost."
@@ -2296,7 +2314,7 @@ async def task_wizard_text_input(message: Message, bot: Bot):
         if not re.fullmatch(r"https?://\S+", link) or len(link) > 500:
             await message.answer("Отправь корректную ссылку, начинающуюся с http:// или https://.")
             return
-        if draft["kind"] in ("subscription", "group", "boost", "views", "reaction"):
+        if draft["kind"] in ("subscription", "group", "boost", "views"):
             try:
                 await resolve_public_channel(bot, link)
             except (ValueError, PermissionError) as exc:
@@ -2313,10 +2331,26 @@ async def task_wizard_text_input(message: Message, bot: Bot):
             await message.answer("Для задания боту нужна ссылка вида https://t.me/SomeBot?start=код")
             return
         async with db_connect() as db:
-            await db.execute("UPDATE task_drafts SET link=?,stage='reward' WHERE user_id=?",
-                             (link, message.from_user.id))
+            if draft["kind"] == "reaction":
+                await db.execute("UPDATE task_drafts SET link=?,stage='reaction_mode' WHERE user_id=?",
+                                 (link, message.from_user.id))
+            else:
+                await db.execute("UPDATE task_drafts SET link=?,stage='reward' WHERE user_id=?",
+                                 (link, message.from_user.id))
             await db.commit()
-        await show_task_reward_picker(message, draft["kind"])
+        if draft["kind"] == "reaction":
+            await message.answer(
+                "👍 <b>РЕЖИМ РЕАКЦИИ</b>\n\nВыбери режим:\n\n"
+                "🎯 <b>Выбранная реакция</b> — отправь скриншот-образец нужной реакции. Его увидит каждый исполнитель.\n\n"
+                "🎲 <b>Любая реакция</b> — исполнитель ставит любую реакцию. Скриншот результата всё равно обязателен.\n\n"
+                "Награда начисляется после твоего одобрения скриншота.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="🎯 Выбранная реакция", callback_data="tw_reaction_mode_selected")],
+                    [InlineKeyboardButton(text="🎲 Любая реакция", callback_data="tw_reaction_mode_random")],
+                    [InlineKeyboardButton(text="✖️ Отмена", callback_data="tw_cancel")]
+                ]), parse_mode="HTML")
+        else:
+            await show_task_reward_picker(message, draft["kind"])
     elif stage == "reward_custom":
         raw = message.text.strip().replace(" ", "").replace(",", "")
         if not raw.isdigit() or not MIN_REWARD[draft["kind"]] <= int(raw) <= 10_000_000:
@@ -2337,6 +2371,32 @@ async def task_wizard_text_input(message: Message, bot: Bot):
                              (int(raw), message.from_user.id))
             await db.commit()
         await show_task_confirmation(message, message.from_user.id)
+
+
+@dp.callback_query(F.data == "tw_reaction_mode_selected")
+async def task_reaction_mode_selected(callback: CallbackQuery):
+    draft = await get_task_draft(callback.from_user.id)
+    if not draft or draft["kind"] != "reaction" or draft["stage"] != "reaction_mode":
+        await callback.answer("Шаг уже закрыт. Начни создание заново.", show_alert=True)
+        return
+    async with db_connect() as db:
+        await db.execute("UPDATE task_drafts SET reaction_mode='selected',stage='reaction_sample' WHERE user_id=?", (callback.from_user.id,))
+        await db.commit()
+    await callback.message.answer("📸 <b>ОБРАЗЕЦ РЕАКЦИИ</b>\n\nОтправь скриншот поста, на котором хорошо видна нужная реакция. Его увидит каждый исполнитель.", parse_mode="HTML")
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "tw_reaction_mode_random")
+async def task_reaction_mode_random(callback: CallbackQuery):
+    draft = await get_task_draft(callback.from_user.id)
+    if not draft or draft["kind"] != "reaction" or draft["stage"] != "reaction_mode":
+        await callback.answer("Шаг уже закрыт. Начни создание заново.", show_alert=True)
+        return
+    async with db_connect() as db:
+        await db.execute("UPDATE task_drafts SET reaction_mode='random',reaction_sample_file_id=NULL,stage='reward' WHERE user_id=?", (callback.from_user.id,))
+        await db.commit()
+    await show_task_reward_picker(callback.message, "reaction")
+    await callback.answer("Выбран режим «Любая реакция».")
 
 
 @dp.callback_query(F.data.startswith("tw_reward_"))
@@ -2451,8 +2511,11 @@ async def task_wizard_confirm(callback: CallbackQuery):
         await db.execute("UPDATE users SET balance=balance-? WHERE user_id=?", (fee, user_id))
         fee_id = await record_ledger(db, user_id, -fee, "platform_fee", "Комиссия платформы 10%")
         cur = await db.execute("""INSERT INTO tasks
-            (owner_id,kind,link,reward,quantity,remaining_budget) VALUES(?,?,?,?,?,?)""",
-            (user_id,draft["kind"],draft["link"],draft["reward"],draft["quantity"],budget))
+            (owner_id,kind,link,reward,quantity,remaining_budget,reaction_mode,reaction_sample_file_id)
+            VALUES(?,?,?,?,?,?,?,?)""",
+            (user_id,draft["kind"],draft["link"],draft["reward"],draft["quantity"],budget,
+             draft["reaction_mode"] if draft["kind"] == "reaction" else None,
+             draft["reaction_sample_file_id"] if draft["kind"] == "reaction" else None))
         task_id = cur.lastrowid
         await db.execute("UPDATE boost_ledger SET reference=? WHERE id IN (?,?)",
                          (f"task:{task_id}", budget_id, fee_id))
@@ -2948,15 +3011,31 @@ async def claim_handler(callback: CallbackQuery, bot: Bot):
             f"📌 <b>ЗАДАНИЕ #{task_id}</b>\n\n1. Открой ссылку и {action}.\n2. Вернись сюда и нажми проверку.\n"
             "Проверка выполняется средствами Telegram, скриншот не нужен.", kb)
     elif task["kind"] == "reaction":
+        mode = task["reaction_mode"] or "legacy_auto"
+        if mode == "selected" and task["reaction_sample_file_id"]:
+            try:
+                await bot.send_photo(user_id, task["reaction_sample_file_id"],
+                    caption=f"🎯 <b>Образец реакции для задания #{task_id}</b>\nПоставь именно такую реакцию на публикацию.", parse_mode="HTML")
+            except Exception:
+                log.exception("Could not send reaction sample task_id=%s", task_id)
+                async with db_connect() as db:
+                    await db.execute("UPDATE claims SET status='cancelled' WHERE task_id=? AND worker_id=? AND status='claimed'", (task_id, user_id))
+                    await db.commit()
+                await callback.answer("Не удалось отправить образец. Попробуй позже.", show_alert=True)
+                return
+        reaction_instruction = ("Поставь на публикацию любую реакцию на свой выбор." if mode == "random"
+            else "Поставь именно ту реакцию, которая показана на образце выше." if mode == "selected"
+            else "Поставь реакцию 👍 на публикацию.")
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="🔗 Открыть публикацию", url=task["link"])],
             [InlineKeyboardButton(text="✖️ Отказаться", callback_data=f"task_claim_cancel_{task_id}")]
         ])
         await safe_edit(callback.message,
             f"👍 <b>ЗАДАНИЕ #{task_id} · РЕАКЦИЯ</b>\n\n"
-            "Поставь на публикацию реакцию 👍. BOOSTORA автоматически получит событие от Telegram, "
-            "если остаётся администратором канала. Если событие не придёт, отправь скриншот как фото с номером задания.",
-            kb)
+            f"1. {reaction_instruction}\n"
+            "2. Сделай скриншот, чтобы были видны публикация и установленная реакция.\n"
+            f"3. Отправь скриншот сюда как фото с подписью #{task_id}.\n\n"
+            "Награда будет начислена после проверки заказчиком.", kb)
     elif task["kind"] == "views":
         try:
             match = re.fullmatch(r"https?://(?:www\.)?t\.me/([A-Za-z0-9_]{5,})/(\d+)/?", task["link"])
@@ -3197,7 +3276,7 @@ async def reaction_update_handler(event: MessageReactionUpdated, bot: Bot):
     matched = None
     async with db_connect() as db:
         tasks = await (await db.execute(
-            "SELECT * FROM tasks WHERE kind='reaction' AND status='active' AND completed<quantity"
+            "SELECT * FROM tasks WHERE kind='reaction' AND reaction_mode='legacy_auto' AND status='active' AND completed<quantity"
         )).fetchall()
         for task in tasks:
             match = re.fullmatch(r"https?://(?:www\.)?t\.me/([A-Za-z0-9_]{5,})/(\d+)/?", task["link"])
@@ -3264,7 +3343,7 @@ async def reaction_update_handler(event: MessageReactionUpdated, bot: Bot):
 @dp.message(Command("proof"))
 async def proof_handler(message: Message):
     await message.answer(
-        "📸 Для заданий на реакцию или запуск стороннего бота отправь скриншот как фото в этот чат. "
+        "📸 Для любого задания на реакцию (выбранной или любой) и запуска стороннего бота обязательно отправь скриншот как фото в этот чат. "
         "Укажи номер задания в подписи, например #123. Подписки, группы и Boost проверяются автоматически.")
 
 
@@ -3273,6 +3352,15 @@ async def reaction_photo_proof_handler(message: Message, bot: Bot):
     uid = message.from_user.id
     if await is_banned(uid):
         await message.answer("⛔ Доступ ограничен.")
+        return
+    draft = await get_task_draft(uid)
+    if draft and draft["kind"] == "reaction" and draft["stage"] == "reaction_sample":
+        photo_id = message.photo[-1].file_id
+        async with db_connect() as db:
+            await db.execute("UPDATE task_drafts SET reaction_sample_file_id=?,stage='reward' WHERE user_id=? AND stage='reaction_sample'", (photo_id, uid))
+            await db.commit()
+        await message.answer("✅ <b>Образец сохранён!</b> Он будет показан исполнителям. Теперь выбери награду.", parse_mode="HTML")
+        await show_task_reward_picker(message, "reaction")
         return
     caption = (message.caption or "").strip()
     match = re.search(r"#?(\d+)", caption)
@@ -3313,7 +3401,7 @@ async def reaction_photo_proof_handler(message: Message, bot: Bot):
                     f"Исполнитель: <code>{uid}</code>\n"
                     "Проверь скриншот и выбери решение.",
             reply_markup=kb, parse_mode="HTML")
-        await message.answer("📨 Скриншот отправлен владельцу задания на проверку.")
+        await message.answer("📨 Скриншот отправлен заказчику на проверку. После его одобрения BOOST будут начислены.")
     except TelegramForbiddenError:
         await message.answer("⚠️ Скриншот сохранён, но владелец задания не может получить сообщение. Попроси его открыть бота и повтори позже.")
     except Exception:
