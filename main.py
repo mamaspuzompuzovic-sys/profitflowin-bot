@@ -659,7 +659,7 @@ async def tasks_handler(callback: CallbackQuery):
             f"Тип: {task['kind']}\n"
             f"Награда: <b>{task['reward']:,} BOOST</b>\n"
             f"Свободных мест: {task['quantity'] - task['completed'] - task['reserved']}\n"
-            f"Ссылка: {task['link']}",
+            f"Ссылка: {escape(task['link'])}",
             reply_markup=keyboard,
             parse_mode="HTML"
         )
