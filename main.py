@@ -84,7 +84,8 @@ class SecurityMiddleware(BaseMiddleware):
             row = await (await db.execute(
                 "SELECT banned FROM users WHERE user_id=?", (user.id,)
             )).fetchone()
-        if row and row["banned"]:
+        appeal_command = isinstance(event, Message) and (event.text or "").strip().lower().startswith("/appeal")
+        if row and row["banned"] and not appeal_command:
             if isinstance(event, CallbackQuery):
                 await event.answer("Доступ ограничен.", show_alert=True)
             elif isinstance(event, Message):
@@ -154,6 +155,13 @@ async def init_db():
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
         )""")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_security_events_created ON security_events(id DESC)")
+        await db.execute("""CREATE TABLE IF NOT EXISTS security_appeals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+            appeal_text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+            admin_note TEXT NOT NULL DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            resolved_at TEXT
+        )""")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_appeals_status ON security_appeals(status, id DESC)")
         await db.execute("""CREATE TABLE IF NOT EXISTS schema_migrations (
             name TEXT PRIMARY KEY, applied_at TEXT DEFAULT CURRENT_TIMESTAMP
         )""")
@@ -176,6 +184,10 @@ async def init_db():
         user_names = {row["name"] for row in user_columns}
         if "referral_paid" not in user_names:
             await db.execute("ALTER TABLE users ADD COLUMN referral_paid INTEGER NOT NULL DEFAULT 0")
+        if "ban_reason" not in user_names:
+            await db.execute("ALTER TABLE users ADD COLUMN ban_reason TEXT")
+        if "banned_at" not in user_names:
+            await db.execute("ALTER TABLE users ADD COLUMN banned_at TEXT")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, id)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(task_id, status)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_id)")
@@ -203,6 +215,28 @@ async def log_security_event(user_id, event, details=""):
             await db.commit()
     except Exception:
         log.exception("Could not write security event")
+
+
+async def auto_ban_user(user_id, reason, bot=None):
+    """Permanent automated ban reserved for repeated high-confidence fraud signals."""
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        await db.execute(
+            "UPDATE users SET banned=1, ban_reason=?, banned_at=CURRENT_TIMESTAMP WHERE user_id=?",
+            (reason[:300], user_id))
+        await db.execute(
+            "INSERT INTO security_events(user_id,event,details) VALUES(?,?,?)",
+            (user_id, "auto_ban", reason[:300]))
+        await db.commit()
+    if ADMIN_ID and bot:
+        try:
+            await bot.send_message(
+                ADMIN_ID,
+                f"🚨 <b>Автоматический бан BOOSTORA</b>\nПользователь: <code>{user_id}</code>\n"
+                f"Причина: {html.escape(reason)}\nПользователь может подать /appeal.",
+                parse_mode="HTML")
+        except Exception:
+            log.exception("Failed to notify admin about auto-ban")
 
 
 async def get_user(user_id):
@@ -371,6 +405,17 @@ async def successful_payment_handler(message: Message, bot: Bot):
     boost = STAR_PACKAGES.get(stars)
     if not boost or payload_stars != stars or payment.currency != "XTR":
         log.warning("Rejected invalid successful payment update for user_id=%s", message.from_user.id)
+        await log_security_event(message.from_user.id, "invalid_payment_update",
+                                 f"currency={payment.currency}; amount={stars}; payload_valid={payload_stars == stars}")
+        async with db_connect() as db:
+            count = await (await db.execute("""
+                SELECT COUNT(*) AS n FROM security_events
+                WHERE user_id=? AND event='invalid_payment_update'
+                AND created_at >= datetime('now','-24 hours')
+            """, (message.from_user.id,))).fetchone()
+        if count and count["n"] >= 3:
+            await auto_ban_user(message.from_user.id,
+                                "3 invalid successful-payment updates within 24 hours", bot)
         await message.answer("⚠️ Не удалось проверить платёж. Обратись в поддержку.")
         return
     await register_user(message.from_user.id, message.from_user.username,
@@ -823,7 +868,8 @@ async def admin_handler(message: Message):
         f"Суммарные балансы: {balances['n']:,} BOOST\n\n"
         "Команды:\n/finance — финансовая сводка\n/payments — последние платежи\n"
         "/give USER_ID BOOST\n/ledger USER_ID — история операций\n/ban USER_ID\n/unban USER_ID\n"
-        "/user USER_ID\n/security — события безопасности\n/broadcast ТЕКСТ\n"
+        "/user USER_ID\n/security — события безопасности\n/appeals — очередь апелляций\n"
+        "/resolve ID allow|deny — решение по апелляции\n/broadcast ТЕКСТ\n"
         "/backup — скачать резервную копию", parse_mode="HTML")
 
 
@@ -890,6 +936,104 @@ async def admin_ledger_handler(message: Message):
                      f"<b>{sign}{row['amount']:,} BOOST</b> · {html.escape(row['operation'])}\n"
                      f"{desc}{ref}\nОстаток: {row['balance_after']:,} BOOST")
     await message.answer("\n\n".join(lines), parse_mode="HTML")
+
+
+@dp.message(Command("appeal"))
+async def appeal_handler(message: Message):
+    user_id = message.from_user.id
+    user = await get_user(user_id)
+    if not user or not user["banned"]:
+        await message.answer("Апелляция доступна только при действующей блокировке.")
+        return
+    appeal_text = (message.text or "").partition(" ")[2].strip()
+    if len(appeal_text) < 10 or len(appeal_text) > 1500:
+        await message.answer("Напиши объяснение от 10 до 1500 символов: /appeal причина блокировки и пояснение")
+        return
+    async with db_connect() as db:
+        pending = await (await db.execute(
+            "SELECT id FROM security_appeals WHERE user_id=? AND status='pending'",
+            (user_id,))).fetchone()
+        if pending:
+            await message.answer(f"Апелляция уже рассматривается. Номер: #{pending['id']}")
+            return
+        cur = await db.execute(
+            "INSERT INTO security_appeals(user_id, appeal_text) VALUES(?,?)",
+            (user_id, appeal_text))
+        appeal_id = cur.lastrowid
+        await db.commit()
+    await log_security_event(user_id, "appeal_submitted", f"appeal_id={appeal_id}")
+    await message.answer(f"📨 Апелляция #{appeal_id} отправлена администратору.")
+    if ADMIN_ID:
+        try:
+            await message.bot.send_message(
+                ADMIN_ID, f"📨 <b>Новая апелляция #{appeal_id}</b>\n"
+                f"Пользователь: <code>{user_id}</code>\n"
+                f"{html.escape(appeal_text)}\n\n"
+                f"Решение: /resolve {appeal_id} allow или /resolve {appeal_id} deny",
+                parse_mode="HTML")
+        except Exception:
+            log.exception("Failed to notify admin about appeal")
+
+
+@dp.message(Command("appeals"))
+async def admin_appeals_handler(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    async with db_connect() as db:
+        rows = await (await db.execute("""
+            SELECT id,user_id,appeal_text,created_at FROM security_appeals
+            WHERE status='pending' ORDER BY id ASC LIMIT 20
+        """)).fetchall()
+    if not rows:
+        await message.answer("Ожидающих апелляций нет.")
+        return
+    lines = ["📨 <b>АПЕЛЛЯЦИИ</b>"]
+    for row in rows:
+        lines.append(f"\n<b>#{row['id']}</b> · ID <code>{row['user_id']}</code> · "
+                     f"{html.escape(row['created_at'])}\n{html.escape(row['appeal_text'])}")
+    await message.answer("\n".join(lines), parse_mode="HTML")
+
+
+@dp.message(Command("resolve"))
+async def admin_resolve_appeal_handler(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    p = (message.text or "").split(maxsplit=2)
+    if len(p) != 3 or not p[1].isdigit() or p[2].lower() not in ("allow", "deny"):
+        await message.answer("Формат: /resolve ID allow|deny")
+        return
+    appeal_id, decision = int(p[1]), p[2].lower()
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        appeal = await (await db.execute(
+            "SELECT * FROM security_appeals WHERE id=? AND status='pending'",
+            (appeal_id,))).fetchone()
+        if not appeal:
+            await db.rollback()
+            await message.answer("Ожидающая апелляция не найдена.")
+            return
+        if decision == "allow":
+            await db.execute(
+                "UPDATE users SET banned=0, ban_reason=NULL, banned_at=NULL WHERE user_id=?",
+                (appeal["user_id"],))
+        await db.execute("""
+            UPDATE security_appeals SET status=?, admin_note=?, resolved_at=CURRENT_TIMESTAMP
+            WHERE id=?
+        """, ("approved" if decision == "allow" else "denied",
+              f"Решение администратора {message.from_user.id}", appeal_id))
+        await db.execute(
+            "INSERT INTO security_events(user_id,event,details) VALUES(?,?,?)",
+            (appeal["user_id"], "appeal_" + decision, f"appeal_id={appeal_id}; admin={message.from_user.id}"))
+        await db.commit()
+    try:
+        await message.bot.send_message(
+            appeal["user_id"],
+            "✅ Апелляция одобрена. Доступ восстановлен." if decision == "allow"
+            else "❌ Апелляция отклонена. Блокировка остаётся.")
+    except Exception:
+        pass
+    await message.answer("Решение сохранено. Доступ восстановлен." if decision == "allow"
+                         else "Апелляция отклонена; блокировка сохранена.")
 
 
 @dp.message(Command("security"))
