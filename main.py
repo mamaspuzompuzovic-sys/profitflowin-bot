@@ -3704,9 +3704,9 @@ async def referral_share_handler(callback: CallbackQuery, bot: Bot):
     me = await bot.get_me()
     link = f"https://t.me/{me.username}?start=ref_{callback.from_user.id}"
     share_text = (
-        "🚀 Попробуй BOOSTORA!\\n"
+        "🚀 Попробуй BOOSTORA!\n"
         "Выполняй задания, получай внутреннюю валюту BOOST и используй её "
-        "для продвижения своего Telegram-канала или бота.\\n"
+        "для продвижения своего Telegram-канала или бота.\n"
         "Новичкам доступен стартовый бонус. Присоединяйся!"
     )
     share_url = (
@@ -3714,7 +3714,7 @@ async def referral_share_handler(callback: CallbackQuery, bot: Bot):
         + "&text=" + quote(share_text, safe="")
     )
     await callback.message.answer(
-        "📨 <b>Поделись BOOSTORA</b>\\n\\n"
+        "📨 <b>Поделись BOOSTORA</b>\n\n"
         "Нажми кнопку ниже, выбери чат или канал и отправь приглашение. "
         "Ссылка персональная — приглашённые друзья будут учитываться в твоей статистике.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
@@ -3731,11 +3731,11 @@ async def referral_promo_handler(callback: CallbackQuery, bot: Bot):
     me = await bot.get_me()
     link = f"https://t.me/{me.username}?start=ref_{callback.from_user.id}"
     promo = (
-        "🚀 Присоединяйся к BOOSTORA!\\n\\n"
+        "🚀 Присоединяйся к BOOSTORA!\n\n"
         "Выполняй задания, получай внутреннюю валюту BOOST и используй её "
         "для продвижения своего Telegram-канала или бота. "
-        "Участвуй в рейтингах и открывай достижения.\\n\\n"
-        "Новичкам доступен стартовый бонус.\\n\\n"
+        "Участвуй в рейтингах и открывай достижения.\n\n"
+        "Новичкам доступен стартовый бонус.\n\n"
         f"Персональная ссылка: {link}"
     )
     share_url = (
@@ -3743,8 +3743,8 @@ async def referral_promo_handler(callback: CallbackQuery, bot: Bot):
         + "&text=" + quote(promo, safe="")
     )
     await callback.message.answer(
-        "📣 <b>ГОТОВЫЙ ТЕКСТ ДЛЯ ПРИГЛАШЕНИЯ</b>\\n\\n"
-        f"<code>{html.escape(promo)}</code>\\n\\n"
+        "📣 <b>ГОТОВЫЙ ТЕКСТ ДЛЯ ПРИГЛАШЕНИЯ</b>\n\n"
+        f"<code>{html.escape(promo)}</code>\n\n"
         "Можешь скопировать текст или сразу выбрать чат для отправки. "
         "Не рассылай нежелательные сообщения.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
