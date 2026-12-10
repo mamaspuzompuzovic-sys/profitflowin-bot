@@ -22,7 +22,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
     LabeledPrice, PreCheckoutQuery, FSInputFile,
-    ReplyKeyboardMarkup, KeyboardButton,
+    ReplyKeyboardMarkup, KeyboardButton, MessageReactionUpdated,
 )
 
 logging.basicConfig(level=logging.INFO, stream=sys.stdout)
@@ -1980,7 +1980,7 @@ async def task_wizard_kind(callback: CallbackQuery):
         + {
             "subscription": "Отправь публичную ссылку на канал. BOOSTORA должен быть администратором.",
             "views": "Отправь ссылку на конкретный пост https://t.me/channel/123. BOOSTORA должен быть администратором канала, чтобы доставить копию поста исполнителю. Telegram не сообщает боту факт прочтения.",
-            "reaction": "Отправь ссылку на публикацию. Подтверждение — скриншот реакции.",
+            "reaction": "Отправь ссылку на конкретный пост. Добавь BOOSTORA администратором канала: реакция 👍 будет засчитываться автоматически через Telegram. Если Telegram не передаст событие, можно прислать скриншот.",
             "group": "Отправь публичную ссылку на группу. Добавь BOOSTORA администратором для проверки вступления.",
             "bot": "Отправь ссылку на стороннего бота. Исполнитель нажмёт Start, пройдёт капчу и пришлёт скриншот.",
             "boost": "Отправь публичную ссылку на канал или группу. Добавь BOOSTORA администратором для проверки Boost."
@@ -2296,7 +2296,7 @@ async def task_wizard_text_input(message: Message, bot: Bot):
         if not re.fullmatch(r"https?://\S+", link) or len(link) > 500:
             await message.answer("Отправь корректную ссылку, начинающуюся с http:// или https://.")
             return
-        if draft["kind"] in ("subscription", "group", "boost", "views"):
+        if draft["kind"] in ("subscription", "group", "boost", "views", "reaction"):
             try:
                 await resolve_public_channel(bot, link)
             except (ValueError, PermissionError) as exc:
@@ -2306,8 +2306,8 @@ async def task_wizard_text_input(message: Message, bot: Bot):
                 log.exception("Could not validate task target")
                 await message.answer("❌ Не удалось проверить объект Telegram. Убедись, что ссылка публичная и BOOSTORA — администратор.")
                 return
-        if draft["kind"] == "views" and not re.fullmatch(r"https?://(?:www\.)?t\.me/[A-Za-z0-9_]{5,}/\d+/?", link):
-            await message.answer("Для просмотра нужна ссылка на конкретный пост: https://t.me/channel/123")
+        if draft["kind"] in ("views", "reaction") and not re.fullmatch(r"https?://(?:www\.)?t\.me/[A-Za-z0-9_]{5,}/\d+/?", link):
+            await message.answer("Для этого задания нужна ссылка на конкретный пост: https://t.me/channel/123")
             return
         if draft["kind"] == "bot" and not re.fullmatch(r"https?://(?:www\.)?t\.me/[A-Za-z0-9_]{5,}(?:\?start=[A-Za-z0-9_-]+)?/?", link):
             await message.answer("Для задания боту нужна ссылка вида https://t.me/SomeBot?start=код")
@@ -2491,7 +2491,7 @@ async def create_task_handler(message: Message):
     if not re.fullmatch(r"https?://\S+", link) or len(link) > 500:
         await message.answer("Укажи корректную ссылку http:// или https://.")
         return
-    if kind in ("subscription", "group", "boost", "views"):
+    if kind in ("subscription", "group", "boost", "views", "reaction"):
         try:
             await resolve_public_channel(message.bot, link)
         except (ValueError, PermissionError) as exc:
@@ -2501,8 +2501,8 @@ async def create_task_handler(message: Message):
             log.exception("Could not validate task target")
             await message.answer("❌ Не удалось проверить объект Telegram. Убедись, что ссылка публичная и BOOSTORA добавлен администратором.")
             return
-    if kind == "views" and not re.fullmatch(r"https?://(?:www\.)?t\.me/[A-Za-z0-9_]{5,}/\d+/?", link):
-        await message.answer("Для просмотров нужна ссылка на пост: https://t.me/channel/123")
+    if kind in ("views", "reaction") and not re.fullmatch(r"https?://(?:www\.)?t\.me/[A-Za-z0-9_]{5,}/\d+/?", link):
+        await message.answer("Для этого задания нужна ссылка на пост: https://t.me/channel/123")
         return
     if kind == "bot" and not re.fullmatch(r"https?://(?:www\.)?t\.me/[A-Za-z0-9_]{5,}(?:\?start=[A-Za-z0-9_-]+)?/?", link):
         await message.answer("Для задания боту нужна ссылка вида https://t.me/SomeBot?start=код")
@@ -2947,6 +2947,16 @@ async def claim_handler(callback: CallbackQuery, bot: Bot):
         await safe_edit(callback.message,
             f"📌 <b>ЗАДАНИЕ #{task_id}</b>\n\n1. Открой ссылку и {action}.\n2. Вернись сюда и нажми проверку.\n"
             "Проверка выполняется средствами Telegram, скриншот не нужен.", kb)
+    elif task["kind"] == "reaction":
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔗 Открыть публикацию", url=task["link"])],
+            [InlineKeyboardButton(text="✖️ Отказаться", callback_data=f"task_claim_cancel_{task_id}")]
+        ])
+        await safe_edit(callback.message,
+            f"👍 <b>ЗАДАНИЕ #{task_id} · РЕАКЦИЯ</b>\n\n"
+            "Поставь на публикацию реакцию 👍. BOOSTORA автоматически получит событие от Telegram, "
+            "если остаётся администратором канала. Если событие не придёт, отправь скриншот как фото с номером задания.",
+            kb)
     elif task["kind"] == "views":
         try:
             match = re.fullmatch(r"https?://(?:www\.)?t\.me/([A-Za-z0-9_]{5,})/(\d+)/?", task["link"])
@@ -3173,6 +3183,82 @@ async def task_view_done_handler(callback: CallbackQuery, bot: Bot):
         InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="➡️ Следующее задание", callback_data="tasks")]]))
     await callback.answer("Начислено!")
+
+
+@dp.message_reaction()
+async def reaction_update_handler(event: MessageReactionUpdated, bot: Bot):
+    user = getattr(event, "user", None)
+    if not user:
+        return
+    uid = user.id
+    if not any(getattr(reaction, "emoji", None) == "👍" for reaction in (event.new_reaction or [])):
+        return
+    notifications = []
+    matched = None
+    async with db_connect() as db:
+        tasks = await (await db.execute(
+            "SELECT * FROM tasks WHERE kind='reaction' AND status='active' AND completed<quantity"
+        )).fetchall()
+        for task in tasks:
+            match = re.fullmatch(r"https?://(?:www\\.)?t\\.me/([A-Za-z0-9_]{5,})/(\\d+)/?", task["link"])
+            if not match or int(match.group(2)) != event.message_id:
+                continue
+            try:
+                chat = await bot.get_chat("@" + match.group(1))
+            except Exception:
+                continue
+            if chat.id == event.chat.id:
+                matched = task
+                break
+    if not matched or await is_banned(uid):
+        return
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        task = await (await db.execute(
+            "SELECT * FROM tasks WHERE id=? AND status='active'", (matched["id"],)
+        )).fetchone()
+        claim = await (await db.execute(
+            "SELECT * FROM claims WHERE task_id=? AND worker_id=? AND status='claimed'",
+            (matched["id"], uid)
+        )).fetchone()
+        if not task or not claim or task["completed"] >= task["quantity"] or task["remaining_budget"] < task["reward"]:
+            await db.rollback()
+            return
+        worker = await (await db.execute("SELECT banned FROM users WHERE user_id=?", (uid,))).fetchone()
+        if not worker or worker["banned"]:
+            await db.rollback()
+            return
+        await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (task["reward"], uid))
+        earning_ref = f"claim:{claim['id']}"
+        await record_ledger(db, uid, task["reward"], "task_reward",
+                            f"Награда за реакцию 👍 по заданию #{task['id']}", earning_ref)
+        partner = await apply_referral_partner_commission(db, uid, task["reward"], earning_ref)
+        if partner:
+            notifications.append((partner[0], partner[1], f"💸 Партнёрская комиссия 5% за активность друга {uid}"))
+        await award_xp(db, uid, max(10, min(100, task["reward"]//100)), "task_approved")
+        completed = task["completed"] + 1
+        remaining = task["remaining_budget"] - task["reward"]
+        status = "completed" if completed >= task["quantity"] else "active"
+        await db.execute("UPDATE tasks SET completed=?,remaining_budget=?,status=? WHERE id=?",
+                         (completed, remaining, status, task["id"]))
+        await db.execute("UPDATE claims SET status='approved',reviewed_at=CURRENT_TIMESTAMP WHERE id=?",
+                         (claim["id"],))
+        notifications.extend(await mark_user_first_task(db, uid))
+        await db.commit()
+    for recipient_id, amount, reason in notifications:
+        try:
+            await bot.send_message(recipient_id, reason + (f"! Начислено <b>+{amount:,} BOOST</b>." if amount else "."),
+                                   parse_mode="HTML")
+        except Exception:
+            log.info("Reaction task reward notification could not be delivered")
+    try:
+        await bot.send_message(uid,
+            f"✅ Реакция 👍 подтверждена автоматически! Начислено <b>+{task['reward']:,} BOOST</b>.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="➡️ Следующее задание", callback_data="tasks")]]))
+    except Exception:
+        log.info("Reaction task completion notification could not be delivered")
 
 
 @dp.message(Command("proof"))
