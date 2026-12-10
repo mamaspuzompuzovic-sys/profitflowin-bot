@@ -1384,12 +1384,19 @@ async def claim_handler(callback: CallbackQuery):
             await db.rollback()
             await callback.answer("Свободных мест больше нет.", show_alert=True)
             return
-        try:
+        existing = await (await db.execute(
+            "SELECT id,status FROM claims WHERE task_id=? AND worker_id=?", (task_id, user_id)
+        )).fetchone()
+        if existing:
+            if existing["status"] in ("claimed", "submitted", "approved"):
+                await db.rollback()
+                await callback.answer("Ты уже участвуешь в этом задании или оно засчитано.", show_alert=True)
+                return
+            await db.execute(
+                "UPDATE claims SET status='claimed',proof=NULL,reviewed_at=NULL WHERE id=?",
+                (existing["id"],))
+        else:
             await db.execute("INSERT INTO claims(task_id, worker_id) VALUES (?, ?)", (task_id, user_id))
-        except aiosqlite.IntegrityError:
-            await db.rollback()
-            await callback.answer("Ты уже участвовал в этом задании.", show_alert=True)
-            return
         await db.commit()
     if task["kind"] == "subscription":
         kb = InlineKeyboardMarkup(inline_keyboard=[
