@@ -221,6 +221,10 @@ async def auto_ban_user(user_id, reason, bot=None):
     """Permanent automated ban reserved for repeated high-confidence fraud signals."""
     async with db_connect() as db:
         await db.execute("BEGIN IMMEDIATE")
+        # A Telegram-authenticated payment update may arrive before /start.
+        # Ensure the account row exists so the ban is actually enforceable.
+        await db.execute(
+            "INSERT OR IGNORE INTO users(user_id) VALUES(?)", (user_id,))
         await db.execute(
             "UPDATE users SET banned=1, ban_reason=?, banned_at=CURRENT_TIMESTAMP WHERE user_id=?",
             (reason[:300], user_id))
@@ -1129,10 +1133,25 @@ async def set_ban(message: Message, banned: int):
     if len(p) != 2 or not p[1].isdigit():
         await message.answer("Формат: /ban USER_ID")
         return
+    target_id = int(p[1])
     async with db_connect() as db:
-        cur = await db.execute("UPDATE users SET banned=? WHERE user_id=?", (banned, int(p[1])))
+        await db.execute("BEGIN IMMEDIATE")
+        if banned:
+            cur = await db.execute(
+                """UPDATE users SET banned=1, ban_reason='Ручная блокировка администратором',
+                   banned_at=CURRENT_TIMESTAMP WHERE user_id=?""", (target_id,))
+            event = "admin_ban"
+        else:
+            cur = await db.execute(
+                "UPDATE users SET banned=0, ban_reason=NULL, banned_at=NULL WHERE user_id=?",
+                (target_id,))
+            event = "admin_unban"
+        if cur.rowcount:
+            await db.execute(
+                "INSERT INTO security_events(user_id,event,details) VALUES(?,?,?)",
+                (target_id, event, f"admin_id={message.from_user.id}"))
         await db.commit()
-    await message.answer("Готово." if cur.rowcount else "Пользователь не найден.")
+    await message.answer("Готово. Действие записано в журнал безопасности." if cur.rowcount else "Пользователь не найден.")
 
 
 @dp.message(Command("ban"))
