@@ -518,6 +518,7 @@ def main_reply_keyboard():
             [KeyboardButton(text="👤 Профиль"), KeyboardButton(text="💎 Пополнить")],
             [KeyboardButton(text="🎁 Ежедневный бонус"), KeyboardButton(text="🏆 Рейтинг")],
             [KeyboardButton(text="🎟 Промокод"), KeyboardButton(text="📈 Статистика")],
+            [KeyboardButton(text="🏅 Достижения")],
             [KeyboardButton(text="🔗 Рефералы"), KeyboardButton(text="🆘 Помощь")],
             [KeyboardButton(text="📜 Правила"), KeyboardButton(text="🔒 Конфиденциальность")],
             [KeyboardButton(text="🏠 Главное меню")],
@@ -709,6 +710,8 @@ async def daily_reward_action(user_id):
         await record_ledger(db,user_id,reward,"daily_reward",f"Ежедневный бонус · серия {streak} дн.",f"daily:{user_id}:{today_s}")
         await db.execute("INSERT INTO daily_rewards(user_id,reward_date,amount,streak) VALUES(?,?,?,?)",(user_id,today_s,reward,streak))
         await award_xp(db,user_id,10+min(streak,10),"daily_reward")
+        if streak >= 7:
+            await db.execute("INSERT OR IGNORE INTO user_achievements(user_id,achievement) VALUES(?, 'streak_7')",(user_id,))
         await db.commit()
         return "ok",reward,streak
 
@@ -747,6 +750,27 @@ async def leaderboard_handler(callback: CallbackQuery):
 @dp.message(Command("top"))
 async def top_command(message: Message):
     await message.answer(await leaderboard_text(),parse_mode="HTML",reply_markup=main_reply_keyboard())
+
+
+async def achievements_text(user_id):
+    labels = {
+        "level_2":"🌱 Первый уровень", "level_5":"🔥 Опытный участник",
+        "level_10":"💎 Ветеран BOOSTORA", "level_20":"👑 Легенда BOOSTORA",
+        "level_30":"🏆 Мастер BOOSTORA", "streak_7":"📅 Неделя активности",
+    }
+    async with db_connect() as db:
+        rows=await (await db.execute("SELECT achievement,awarded_at FROM user_achievements WHERE user_id=? ORDER BY awarded_at",(user_id,))).fetchall()
+    if not rows:
+        return "🏅 <b>ДОСТИЖЕНИЯ</b>\nПока нет наград. Выполняй задания и повышай уровень!"
+    lines=["🏅 <b>ТВОИ ДОСТИЖЕНИЯ</b>",""]
+    for row in rows:
+        lines.append(f"{labels.get(row['achievement'],'🎖 '+row['achievement'])} · {html.escape(row['awarded_at'])}")
+    return "\n".join(lines)
+
+
+@dp.message(Command("achievements"))
+async def achievements_command(message: Message):
+    await message.answer(await achievements_text(message.from_user.id),parse_mode="HTML",reply_markup=main_reply_keyboard())
 
 
 @dp.message(Command("stats"))
@@ -1430,7 +1454,7 @@ async def task_wizard_kind(callback: CallbackQuery):
 @dp.message(F.text.in_({
     "📋 Задания", "🚀 Продвижение", "➕ Создать задание", "📊 Мои задания",
     "👤 Профиль", "💎 Пополнить", "🎁 Ежедневный бонус", "🏆 Рейтинг",
-    "🎟 Промокод", "📈 Статистика", "🔗 Рефералы", "🆘 Помощь",
+    "🎟 Промокод", "📈 Статистика", "🏅 Достижения", "🔗 Рефералы", "🆘 Помощь",
     "📜 Правила", "🔒 Конфиденциальность", "🏠 Главное меню",
     "📨 Обращения", "🛠 Админ-панель", "💰 Финансы", "💳 Платежи",
     "🎁 Начислить BOOST", "✖️ Отменить ответ"
@@ -1474,6 +1498,8 @@ async def reply_menu_router(message: Message, bot: Bot):
         await message.answer("🎟 Для активации отправь команду: /promo КОД")
     elif label == "📈 Статистика":
         await stats_command(message)
+    elif label == "🏅 Достижения":
+        await message.answer(await achievements_text(uid),parse_mode="HTML")
     elif label == "💎 Пополнить":
         await message.answer("💎 <b>Пополнение BOOST</b>\nВыбери пакет Telegram Stars. Платёж поступает владельцу сервиса, BOOST зачисляется на твой внутренний баланс.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Выбрать пакет", callback_data="topup")]]), parse_mode="HTML")
     elif label == "🔗 Рефералы":
