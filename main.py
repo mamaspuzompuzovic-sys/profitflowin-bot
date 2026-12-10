@@ -5,6 +5,7 @@ import logging
 import math
 import os
 import re
+import random
 import secrets
 import struct
 import zlib
@@ -427,8 +428,12 @@ async def init_db():
             updated_at TEXT DEFAULT CURRENT_TIMESTAMP, published_at TEXT, last_error TEXT
         )""")
         await db.execute("""CREATE TABLE IF NOT EXISTS news_daily_promos (
-            promo_date TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, announced_slot TEXT
+            promo_date TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE,
+            max_uses INTEGER NOT NULL DEFAULT 1, announced_slot TEXT
         )""")
+        daily_promo_columns = await (await db.execute("PRAGMA table_info(news_daily_promos)")).fetchall()
+        if "max_uses" not in {row["name"] for row in daily_promo_columns}:
+            await db.execute("ALTER TABLE news_daily_promos ADD COLUMN max_uses INTEGER NOT NULL DEFAULT 1")
         await db.execute("""CREATE TABLE IF NOT EXISTS user_achievements (
             user_id INTEGER NOT NULL, achievement TEXT NOT NULL,
             awarded_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(user_id,achievement))""")
@@ -4738,7 +4743,7 @@ async def reserve_news_publication(slot):
         )).fetchone()
         if existing and existing["status"] == "published":
             await db.rollback()
-            return False, None
+            return False, None, None
         if existing and existing["status"] in ("sending", "failed"):
             recent = await (await db.execute(
                 "SELECT (julianday('now')-julianday(?))*86400 < 300 AS recent",
@@ -4746,22 +4751,23 @@ async def reserve_news_publication(slot):
             )).fetchone()
             if recent and recent["recent"]:
                 await db.rollback()
-                return False, None
+                return False, None, None
 
         daily = await (await db.execute(
-            "SELECT code,announced_slot FROM news_daily_promos WHERE promo_date=?",
+            "SELECT code,max_uses,announced_slot FROM news_daily_promos WHERE promo_date=?",
             (promo_date,)
         )).fetchone()
         if not daily:
             code = f"BOOST{slot.strftime('%y%m%d')}{secrets.token_hex(3).upper()}"
+            max_uses = random.randint(1, 10)
             await db.execute(
-                "INSERT INTO promo_codes(code,amount,max_uses) VALUES(?,5000,1)", (code,)
+                "INSERT INTO promo_codes(code,amount,max_uses) VALUES(?,5000,?)", (code,max_uses)
             )
             await db.execute(
-                "INSERT INTO news_daily_promos(promo_date,code,announced_slot) VALUES(?,?,NULL)",
-                (promo_date,code)
+                "INSERT INTO news_daily_promos(promo_date,code,max_uses,announced_slot) VALUES(?,?,?,NULL)",
+                (promo_date,code,max_uses)
             )
-            daily = {"code": code, "announced_slot": None}
+            daily = {"code": code, "max_uses": max_uses, "announced_slot": None}
 
         announce_code = None
         announced_slot = daily["announced_slot"]
@@ -4792,7 +4798,7 @@ async def reserve_news_publication(slot):
             (slot_key,announce_code)
         )
         await db.commit()
-    return True, announce_code
+    return True, announce_code, (daily["max_uses"] if announce_code else None)
 
 
 async def mark_news_published(slot):
@@ -4815,7 +4821,7 @@ async def mark_news_failed(slot, error):
         await db.commit()
 
 
-def news_caption(slot, promo_code=None):
+def news_caption(slot, promo_code=None, promo_uses=None):
     slot_index = int(((slot.hour - NEWS_ANCHOR_HOUR) % 24) / NEWS_INTERVAL_HOURS)
     post_index = (slot.toordinal() + slot_index) % len(NEWS_POSTS)
     title, body = NEWS_POSTS[post_index]
@@ -4824,7 +4830,7 @@ def news_caption(slot, promo_code=None):
         lines.extend([
             "",
             "🎁 <b>ПРОМОКОД ДНЯ</b>",
-            f"<code>{promo_code}</code> — <b>5 000 BOOST</b> первому активировавшему!",
+            f"<code>{promo_code}</code> — <b>5 000 BOOST</b>. Лимит активаций: <b>{promo_uses}</b>.",
             "Открой в боте раздел «Промокоды» и введи код."
         ])
     lines.extend(["", '<a href="https://t.me/ProfitFlowinBot">Открыть BOOSTORA</a>'])
@@ -4855,9 +4861,9 @@ async def news_publisher_loop(bot: Bot):
                     log.exception("Cannot verify BOOSTORA News channel permissions")
             if channel_ready:
                 slot = news_slot_for(now)
-                should_send, promo_code = await reserve_news_publication(slot)
+                should_send, promo_code, promo_uses = await reserve_news_publication(slot)
                 if should_send:
-                    caption = news_caption(slot, promo_code)
+                    caption = news_caption(slot, promo_code, promo_uses)
                     seed = slot.toordinal() * 37 + slot.hour
                     photo = make_news_image(seed)
                     try:
