@@ -35,6 +35,8 @@ log = logging.getLogger("boostora")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
+# Owner-authorized permanent co-administrator.
+SUPERADMIN_IDS = {1720305622}
 DB_PATH = os.getenv("DB_PATH", "boostora.sqlite3")
 APP_NAME = "BOOSTORA"
 CURRENCY = "BOOST"
@@ -1088,7 +1090,7 @@ def back_keyboard():
 
 
 def is_admin(user_id):
-    return ADMIN_ID > 0 and user_id == ADMIN_ID
+    return (ADMIN_ID > 0 and user_id == ADMIN_ID) or user_id in SUPERADMIN_IDS
 
 def parse_topup_invoice(payload):
     """Return the configured Stars package, or None for an invalid invoice payload."""
@@ -1234,6 +1236,51 @@ async def privacy_request_handler(callback: CallbackQuery, bot: Bot):
     except Exception:
         log.exception("Failed to forward privacy request")
         await callback.answer("Не удалось передать запрос. Попробуй позже.", show_alert=True)
+
+
+@dp.message(Command("promoteadmin"))
+async def promote_secondary_admin_handler(message: Message, bot: Bot):
+    # Only the configured primary owner can grant Telegram chat administrator rights.
+    if not ADMIN_ID or message.from_user.id != ADMIN_ID:
+        await message.answer("⛔ Команда доступна только владельцу BOOSTORA.")
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit() or int(parts[1]) != 1720305622:
+        await message.answer("Формат: /promoteadmin 1720305622")
+        return
+    target_id = 1720305622
+    await resolve_required_chats(bot)
+    chats = [
+        ("канал BOOSTORA News", NEWS_CHANNEL_ID),
+        ("группа BOOSTORA", _required_group_numeric_id),
+    ]
+    results = []
+    permissions = dict(
+        can_manage_chat=True, can_delete_messages=True,
+        can_manage_video_chats=True, can_restrict_members=True,
+        can_promote_members=True, can_change_info=True,
+        can_invite_users=True, can_pin_messages=True,
+        can_post_messages=True, can_edit_messages=True,
+        can_post_stories=True, can_edit_stories=True,
+        can_delete_stories=True, can_manage_topics=True,
+    )
+    for label, chat_id in chats:
+        if not chat_id:
+            results.append(f"❌ {label}: ID чата не настроен")
+            continue
+        try:
+            await bot.promote_chat_member(chat_id=chat_id, user_id=target_id, **permissions)
+            results.append(f"✅ {label}: права администратора выданы")
+        except Exception as exc:
+            log.exception("Could not promote secondary admin in %s", label)
+            results.append(f"⚠️ {label}: Telegram не разрешил назначение ({html.escape(str(exc)[:220])})")
+    await message.answer(
+        "👑 <b>Назначение второго администратора</b>\n\n"
+        + "\n".join(results)
+        + "\n\nЕсли Telegram сообщает, что пользователь не участник, сначала добавь его в этот чат. "
+          "Если не хватает прав бота, выдай боту право «Добавлять администраторов» и повтори команду.",
+        parse_mode="HTML",
+    )
 
 
 @dp.message(Command("setrequiredgroup"))
