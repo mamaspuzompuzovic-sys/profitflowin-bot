@@ -628,8 +628,7 @@ async def activate_new_user_rewards(db, user_id):
            JOIN users u ON u.user_id=?
            WHERE c.id=1
              AND datetime(u.joined_at)>=datetime(c.starts_at)
-             AND datetime(u.joined_at)<datetime(c.ends_at)
-             AND datetime('now')<datetime(c.ends_at)""",
+             AND datetime(u.joined_at)<datetime(c.ends_at)""",
         (user_id,)
     )).fetchone()
     if campaign and await credit_growth_reward(
