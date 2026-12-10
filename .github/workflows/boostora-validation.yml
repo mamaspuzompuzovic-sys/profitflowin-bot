@@ -6,6 +6,7 @@ on:
       - boostora-growth-system
       - boostora-vip-subscriptions
       - boostora-referral-growth
+      - boostora-partner-commission
   pull_request:
     branches:
       - main
@@ -72,6 +73,92 @@ jobs:
                   )).fetchone()
                   assert rewards["n"] == 10
               print("Referral signup, first-task, milestone and idempotency checks passed")
+
+          asyncio.run(run())
+          PY
+      - name: Test 30-day partner cohorts and commissions
+        env:
+          DB_PATH: /tmp/boostora-ci.sqlite3
+        run: |
+          python - <<'PY'
+          import asyncio
+          import time
+          import main
+
+          async def run():
+              await main.init_db()
+              inviter = 710000001
+              await main.register_user(inviter, "partner", "Partner")
+              invitees = []
+              for index in range(10):
+                  invitee = 710000100 + index
+                  invitees.append(invitee)
+                  await main.register_user(invitee, f"active{index}", "Active friend", inviter)
+                  async with main.db_connect() as db:
+                      await db.execute("BEGIN IMMEDIATE")
+                      await main.activate_new_user_rewards(db, invitee)
+                      await main.mark_user_first_task(db, invitee)
+                      if index == 0:
+                          assert await main.apply_referral_partner_commission(
+                              db, invitee, 1000, "before-five"
+                          ) is None
+                      await db.commit()
+
+              async with main.db_connect() as db:
+                  periods = await (await db.execute(
+                      "SELECT * FROM referral_partner_periods WHERE referrer_id=? ORDER BY period_no",
+                      (inviter,)
+                  )).fetchall()
+                  assert len(periods) == 2
+                  assert periods[0]["expires_at"] - periods[0]["starts_at"] == 30 * 24 * 60 * 60
+                  first_members = await (await db.execute(
+                      "SELECT COUNT(*) AS n FROM referral_partner_members WHERE period_id=?",
+                      (periods[0]["id"],)
+                  )).fetchone()
+                  second_members = await (await db.execute(
+                      "SELECT COUNT(*) AS n FROM referral_partner_members WHERE period_id=?",
+                      (periods[1]["id"],)
+                  )).fetchone()
+                  assert first_members["n"] == second_members["n"] == 5
+
+                  first = await main.apply_referral_partner_commission(
+                      db, invitees[0], 1000, "partner-task-1"
+                  )
+                  duplicate = await main.apply_referral_partner_commission(
+                      db, invitees[0], 1000, "partner-task-1"
+                  )
+                  channel = await main.apply_referral_partner_commission(
+                      db, invitees[1], 900, "partner-channel-1"
+                  )
+                  assert first == (inviter, 50)
+                  assert duplicate is None
+                  assert channel == (inviter, 45)
+
+                  await db.execute(
+                      "UPDATE referral_partner_periods SET expires_at=? WHERE id=?",
+                      (int(time.time()) - 1, periods[0]["id"])
+                  )
+                  expired = await main.apply_referral_partner_commission(
+                      db, invitees[0], 1000, "after-expiry"
+                  )
+                  still_active = await main.apply_referral_partner_commission(
+                      db, invitees[5], 1000, "second-period-task"
+                  )
+                  assert expired is None
+                  assert still_active == (inviter, 50)
+
+                  extra = 710000200
+                  await main.register_user(extra, "extra", "Extra friend", inviter)
+                  await main.activate_new_user_rewards(db, extra)
+                  await main.mark_user_first_task(db, extra)
+                  assert await main.apply_referral_partner_commission(
+                      db, extra, 1000, "eleventh-friend-task"
+                  ) is None
+                  total = await (await db.execute(
+                      "SELECT balance FROM users WHERE user_id=?", (inviter,)
+                  )).fetchone()
+                  assert total["balance"] == 78145
+              print("Partner cohorts, 30-day expiry, 5% payouts and idempotency passed")
 
           asyncio.run(run())
           PY
