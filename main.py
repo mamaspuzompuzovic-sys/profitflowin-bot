@@ -513,8 +513,6 @@ async def help_handler(callback: CallbackQuery):
         "/proof — отправить подтверждение\n"
         "/promo — активировать промокод\n"
         "/ledger — история операций\n"
-        "/withdraw СУММА — заявка на вывод BOOST\n"
-        "/cancel_withdraw ID — отменить заявку\n\n"
         "Выбирай задания в разделе «Задания», выполняй их "
         "и отправляй доказательство владельцу.",
         parse_mode="HTML"
@@ -1457,7 +1455,7 @@ async def admin_handler(message: Message):
         f"⏳ На проверке: {pending_count}\n"
         f"💎 Балансы: {balance_sum:,} BOOST\n"
         f"⭐ Платежей Stars: {payments_count}\n\n"
-        "Создать промокод: <code>/makepromo CODE AMOUNT USES</code>\nЗаявки на вывод: <code>/withdrawals</code>",
+        "Финансовый отчёт владельца: <code>/finance</code>",
         parse_mode="HTML"
     )
 
