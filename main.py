@@ -778,6 +778,10 @@ async def proof_handler(message: Message, bot: Bot):
         InlineKeyboardButton(
             text="✅ Подтвердить и выплатить",
             callback_data=f"approve_{task_id}_{message.from_user.id}"
+        ),
+        InlineKeyboardButton(
+            text="❌ Отклонить",
+            callback_data=f"reject_{task_id}_{message.from_user.id}"
         )
     ]])
 
@@ -935,6 +939,59 @@ async def approve_handler(callback: CallbackQuery, bot: Bot):
         except Exception:
             pass
 
+
+
+@dp.callback_query(F.data.startswith("reject_"))
+async def reject_handler(callback: CallbackQuery, bot: Bot):
+    parts = callback.data.split("_")
+    if len(parts) != 3:
+        await callback.answer("Ошибка запроса.", show_alert=True)
+        return
+    try:
+        task_id = int(parts[1])
+        worker_id = int(parts[2])
+    except ValueError:
+        await callback.answer("Некорректные данные заявки.", show_alert=True)
+        return
+
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute(
+            "SELECT owner_id FROM tasks WHERE id=?",
+            (task_id,)
+        )
+        task = await cursor.fetchone()
+        if not task:
+            await db.rollback()
+            await callback.answer("Задание не найдено.", show_alert=True)
+            return
+        if callback.from_user.id != task["owner_id"]:
+            await db.rollback()
+            await callback.answer("Только владелец задания может отклонить.", show_alert=True)
+            return
+        cursor = await db.execute("""
+            UPDATE claims SET status='rejected'
+            WHERE task_id=? AND worker_id=? AND status='submitted'
+        """, (task_id, worker_id))
+        if cursor.rowcount == 0:
+            await db.rollback()
+            await callback.answer("Заявка уже обработана.", show_alert=True)
+            return
+        await db.commit()
+
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except TelegramBadRequest:
+        pass
+    await callback.answer("Заявка отклонена.")
+    try:
+        await bot.send_message(
+            worker_id,
+            f"❌ Подтверждение по заданию #{task_id} отклонено владельцем. "
+            "Место освобождено; повторно взять это задание нельзя."
+        )
+    except Exception:
+        pass
 
 
 # =========================================================
