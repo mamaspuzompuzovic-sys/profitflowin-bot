@@ -774,11 +774,26 @@ async def is_banned(user_id):
 
 
 async def safe_edit(message, text, reply_markup=None):
+    """Replace the current bot message instead of stacking a new screen."""
     try:
         await message.edit_text(text, reply_markup=reply_markup, parse_mode="HTML")
+        return True
     except TelegramBadRequest as exc:
-        if "message is not modified" not in str(exc).lower():
-            raise
+        if "message is not modified" in str(exc).lower():
+            return True
+        if any(reason in str(exc).lower() for reason in (
+            "message can't be edited", "message to edit not found",
+            "there is no text in the message to edit", "message identifier is not specified"
+        )):
+            return False
+        raise
+
+
+async def replace_or_send(message, text, reply_markup=None):
+    """Edit a previous bot screen; send a new one only when editing is impossible."""
+    if await safe_edit(message, text, reply_markup):
+        return message
+    return await message.answer(text, reply_markup=reply_markup, parse_mode="HTML")
 
 
 def main_keyboard():
@@ -1936,10 +1951,11 @@ async def show_task_reward_picker(message, kind):
              for v in values[i:i+2]] for i in range(0, len(values), 2)]
     rows += [[InlineKeyboardButton(text="✏️ Другая сумма", callback_data="tw_reward_custom")],
              [InlineKeyboardButton(text="✖️ Отмена", callback_data="tw_cancel")]]
-    await message.answer(
+    await replace_or_send(
+        message,
         "💎 <b>ШАГ 3/5 · НАГРАДА</b>\n\n"
         f"Минимум: {minimum:,} BOOST. Выбери награду за одного исполнителя.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 async def show_task_quantity_picker(message, reward):
@@ -1948,10 +1964,11 @@ async def show_task_quantity_picker(message, reward):
              for v in values[i:i+3]] for i in range(0, len(values), 3)]
     rows += [[InlineKeyboardButton(text="✏️ Другое количество", callback_data="tw_quantity_custom")],
              [InlineKeyboardButton(text="✖️ Отмена", callback_data="tw_cancel")]]
-    await message.answer(
+    await replace_or_send(
+        message,
         "👥 <b>ШАГ 4/5 · КОЛИЧЕСТВО</b>\n\n"
         f"Награда за одного: {reward:,} BOOST. Сколько выполнений нужно?",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 async def show_task_confirmation(message, user_id):
@@ -1971,7 +1988,8 @@ async def show_task_confirmation(message, user_id):
         [InlineKeyboardButton(text="✏️ Изменить награду", callback_data="tw_edit_reward"),
          InlineKeyboardButton(text="👥 Изменить количество", callback_data="tw_edit_quantity")],
         [InlineKeyboardButton(text="✖️ Отмена", callback_data="tw_cancel")]])
-    await message.answer(
+    await replace_or_send(
+        message,
         "🧾 <b>ШАГ 5/5 · ПРОВЕРКА</b>\n\n"
         f"Тип: {TASK_KIND_LABELS.get(draft['kind'], draft['kind'])}\n"
         f"{'Режим: ' + ('выбранная реакция (образец приложен)' if draft['reaction_mode'] == 'selected' else 'любая реакция') + chr(10) if draft['kind'] == 'reaction' else ''}"
@@ -1980,7 +1998,7 @@ async def show_task_confirmation(message, user_id):
         f"Бюджет: {budget:,} BOOST\nКомиссия 10%: {fee:,} BOOST\n"
         f"<b>Всего: {total:,} BOOST</b>\nБаланс: {balance:,} BOOST\n"
         f"{'✅ Баланса достаточно.' if balance >= total else '⚠️ Не хватает ' + format(total-balance, ',') + ' BOOST.'}",
-        reply_markup=admin_reply_keyboard(), parse_mode="HTML")
+        reply_markup=kb)
 
 
 @dp.callback_query(F.data.startswith("tw_kind_"))
@@ -2339,7 +2357,8 @@ async def task_wizard_text_input(message: Message, bot: Bot):
                                  (link, message.from_user.id))
             await db.commit()
         if draft["kind"] == "reaction":
-            await message.answer(
+            await replace_or_send(
+                message,
                 "👍 <b>РЕЖИМ РЕАКЦИИ</b>\n\nВыбери режим:\n\n"
                 "🎯 <b>Выбранная реакция</b> — отправь скриншот-образец нужной реакции. Его увидит каждый исполнитель.\n\n"
                 "🎲 <b>Любая реакция</b> — исполнитель ставит любую реакцию. Скриншот результата всё равно обязателен.\n\n"
@@ -2382,7 +2401,7 @@ async def task_reaction_mode_selected(callback: CallbackQuery):
     async with db_connect() as db:
         await db.execute("UPDATE task_drafts SET reaction_mode='selected',stage='reaction_sample' WHERE user_id=?", (callback.from_user.id,))
         await db.commit()
-    await callback.message.answer("📸 <b>ОБРАЗЕЦ РЕАКЦИИ</b>\n\nОтправь скриншот поста, на котором хорошо видна нужная реакция. Его увидит каждый исполнитель.", parse_mode="HTML")
+    await replace_or_send(callback.message, "📸 <b>ОБРАЗЕЦ РЕАКЦИИ</b>\n\nОтправь скриншот поста, на котором хорошо видна нужная реакция. Его увидит каждый исполнитель.")
     await callback.answer()
 
 
@@ -2411,7 +2430,7 @@ async def task_wizard_reward(callback: CallbackQuery):
             await db.execute("UPDATE task_drafts SET stage='reward_custom' WHERE user_id=?",
                              (callback.from_user.id,))
             await db.commit()
-        await callback.message.answer(f"Введи награду от {MIN_REWARD[draft['kind']]:,} BOOST.")
+        await replace_or_send(callback.message, f"Введи награду от {MIN_REWARD[draft['kind']]:,} BOOST.")
         await callback.answer()
         return
     reward = int(value)
@@ -2438,7 +2457,7 @@ async def task_wizard_quantity(callback: CallbackQuery):
             await db.execute("UPDATE task_drafts SET stage='quantity_custom' WHERE user_id=?",
                              (callback.from_user.id,))
             await db.commit()
-        await callback.message.answer(f"Введи количество от 1 до {MAX_TASK_QUANTITY}.")
+        await replace_or_send(callback.message, f"Введи количество от 1 до {MAX_TASK_QUANTITY}.")
         await callback.answer()
         return
     quantity = int(value)
