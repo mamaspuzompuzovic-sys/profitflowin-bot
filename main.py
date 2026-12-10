@@ -30,8 +30,8 @@ APP_NAME = "BOOSTORA"
 CURRENCY = "BOOST"
 COMMISSION = 0.10
 REFERRAL_RATE = 0.05
-# Fixed exchange rate: 1 Telegram Star = 1,300 internal BOOST.
-STAR_PACKAGES = {stars: stars * 1_300 for stars in (
+# Fixed exchange rate: 1 Telegram Star = 1,550 internal BOOST.
+STAR_PACKAGES = {stars: stars * 1_550 for stars in (
     25, 50, 75, 100, 125, 150, 200, 250, 300, 400, 500,
     600, 750, 900, 1_000, 1_250, 1_500, 1_750, 2_000,
     2_250, 2_500, 2_750, 3_000, 3_250, 3_500, 3_750,
@@ -88,6 +88,26 @@ async def init_db():
             charge_id TEXT NOT NULL UNIQUE, stars INTEGER NOT NULL,
             boost INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP
         )""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS boost_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+            amount INTEGER NOT NULL, balance_after INTEGER NOT NULL,
+            operation TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+            reference TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )""")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_ledger_user ON boost_ledger(user_id, id DESC)")
+        await db.execute("""CREATE TABLE IF NOT EXISTS schema_migrations (
+            name TEXT PRIMARY KEY, applied_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )""")
+        migration = await (await db.execute(
+            "SELECT name FROM schema_migrations WHERE name='boost_ledger_opening_v1'"
+        )).fetchone()
+        if not migration:
+            await db.execute("""INSERT INTO boost_ledger
+                (user_id, amount, balance_after, operation, description, reference)
+                SELECT user_id, balance, balance, 'opening_balance',
+                       'Начальный баланс при подключении журнала', 'migration_v1'
+                FROM users WHERE balance != 0""")
+            await db.execute("INSERT INTO schema_migrations(name) VALUES ('boost_ledger_opening_v1')")
         # Safe additive migrations for databases created by earlier versions.
         columns = await (await db.execute("PRAGMA table_info(claims)")).fetchall()
         names = {row["name"] for row in columns}
@@ -102,6 +122,17 @@ async def init_db():
         await db.execute("CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_id)")
         await db.commit()
 
+
+async def record_ledger(db, user_id, amount, operation, description="", reference=None):
+    balance = await (await db.execute(
+        "SELECT balance FROM users WHERE user_id=?", (user_id,)
+    )).fetchone()
+    if not balance:
+        raise ValueError(f"Cannot record ledger for missing user {user_id}")
+    await db.execute("""INSERT INTO boost_ledger
+        (user_id, amount, balance_after, operation, description, reference)
+        VALUES (?, ?, ?, ?, ?, ?)""",
+        (user_id, amount, balance["balance"], operation, description, reference))
 
 async def get_user(user_id):
     async with db_connect() as db:
@@ -289,6 +320,9 @@ async def successful_payment_handler(message: Message, bot: Bot):
             (message.from_user.id, payment.telegram_payment_charge_id, stars, boost))
         await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?",
                          (boost, message.from_user.id))
+        await record_ledger(db, message.from_user.id, boost, "topup",
+                            f"Пополнение за {stars} Telegram Stars",
+                            payment.telegram_payment_charge_id)
         referrer = user["referrer"] if user and not user["referral_paid"] else None
         referral_bonus = int(boost * REFERRAL_RATE) if referrer else 0
         if referrer:
@@ -296,6 +330,9 @@ async def successful_payment_handler(message: Message, bot: Bot):
         if referral_bonus:
             await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?",
                              (referral_bonus, referrer))
+            await record_ledger(db, referrer, referral_bonus, "referral_bonus",
+                                f"Реферальный бонус за пополнение пользователя {message.from_user.id}",
+                                payment.telegram_payment_charge_id)
         await db.commit()
     await message.answer(
         f"✅ <b>ПЛАТЁЖ УСПЕШЕН</b>\nНачислено: <b>{boost:,} BOOST</b>",
@@ -374,12 +411,22 @@ async def create_task_handler(message: Message):
             await message.answer(f"Одновременно можно иметь не более {MAX_TASKS_PER_USER} активных заданий.")
             return
         await db.execute("UPDATE users SET balance=balance-? WHERE user_id=?",
-                         (total, message.from_user.id))
+                         (budget, message.from_user.id))
+        await record_ledger(db, message.from_user.id, -budget, "task_budget",
+                            "Резерв наград нового задания")
+        await db.execute("UPDATE users SET balance=balance-? WHERE user_id=?",
+                         (fee, message.from_user.id))
+        await record_ledger(db, message.from_user.id, -fee, "platform_fee",
+                            "Комиссия платформы 10%")
         cur = await db.execute("""INSERT INTO tasks
             (owner_id, kind, link, reward, quantity, remaining_budget)
             VALUES (?, ?, ?, ?, ?, ?)""",
             (message.from_user.id, kind, link, reward, quantity, budget))
         task_id = cur.lastrowid
+        await db.execute("""UPDATE boost_ledger SET reference=?
+            WHERE user_id=? AND reference IS NULL AND operation IN ('task_budget','platform_fee')
+              AND id >= (SELECT COALESCE(MAX(id), 0)-1 FROM boost_ledger)""",
+            (f"task:{task_id}", message.from_user.id))
         await db.commit()
     await message.answer(
         f"✅ <b>ЗАДАНИЕ #{task_id} СОЗДАНО</b>\nНаграда: {reward:,} BOOST\n"
@@ -516,6 +563,9 @@ async def review_claim(callback: CallbackQuery, bot: Bot, approve: bool):
                 return
             await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?",
                              (task["reward"], worker_id))
+            await record_ledger(db, worker_id, task["reward"], "task_reward",
+                                f"Награда за выполнение задания #{task_id}",
+                                f"claim:{claim['id']}")
             completed = task["completed"] + 1
             remaining = task["remaining_budget"] - task["reward"]
             status = "completed" if completed >= task["quantity"] else "active"
@@ -573,6 +623,10 @@ async def cancel_task_handler(message: Message):
             return
         await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?",
                          (task["remaining_budget"], message.from_user.id))
+        if task["remaining_budget"]:
+            await record_ledger(db, message.from_user.id, task["remaining_budget"],
+                                "task_refund", f"Возврат остатка задания #{task_id}",
+                                f"task:{task_id}")
         await db.execute("UPDATE tasks SET status='cancelled', remaining_budget=0 WHERE id=?",
                          (task_id,))
         await db.execute("""UPDATE claims SET status='cancelled'
@@ -702,6 +756,40 @@ async def admin_finance_handler(message: Message):
     )
 
 
+@dp.message(Command("ledger"))
+async def admin_ledger_handler(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer("Формат: /ledger USER_ID")
+        return
+    user_id = int(parts[1])
+    async with db_connect() as db:
+        user = await (await db.execute(
+            "SELECT balance FROM users WHERE user_id=?", (user_id,)
+        )).fetchone()
+        rows = await (await db.execute("""SELECT amount, balance_after, operation,
+            description, reference, created_at FROM boost_ledger
+            WHERE user_id=? ORDER BY id DESC LIMIT 20""", (user_id,))).fetchall()
+    if not user:
+        await message.answer("Пользователь не найден.")
+        return
+    if not rows:
+        await message.answer(f"У пользователя {user_id} пока нет записей журнала. Баланс: {user['balance']:,} BOOST.")
+        return
+    lines = [f"📒 <b>ЖУРНАЛ BOOST</b> · <code>{user_id}</code>",
+             f"Текущий баланс: <b>{user['balance']:,} BOOST</b>", ""]
+    for row in rows:
+        sign = "+" if row["amount"] > 0 else ""
+        desc = html.escape(row["description"] or row["operation"])
+        ref = f" · {html.escape(row['reference'])}" if row["reference"] else ""
+        lines.append(f"<code>{html.escape(row['created_at'])}</code>\n"
+                     f"<b>{sign}{row['amount']:,} BOOST</b> · {html.escape(row['operation'])}\n"
+                     f"{desc}{ref}\nОстаток: {row['balance_after']:,} BOOST")
+    await message.answer("\n\n".join(lines), parse_mode="HTML")
+
+
 @dp.message(Command("payments"))
 async def admin_payments_handler(message: Message):
     if not is_admin(message.from_user.id):
@@ -754,10 +842,15 @@ async def admin_give_handler(message: Message):
         await message.answer("Формат: /give USER_ID BOOST")
         return
     async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
         cur = await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?",
                                (int(p[2]), int(p[1])))
+        if cur.rowcount:
+            await record_ledger(db, int(p[1]), int(p[2]), "admin_credit",
+                                f"Ручное начисление администратором {message.from_user.id}",
+                                f"admin:{message.message_id}")
         await db.commit()
-    await message.answer("Баланс начислен." if cur.rowcount else "Пользователь не найден.")
+    await message.answer("Баланс начислен и записан в журнал." if cur.rowcount else "Пользователь не найден.")
 
 
 async def set_ban(message: Message, banned: int):
