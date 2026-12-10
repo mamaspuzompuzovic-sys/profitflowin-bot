@@ -17,6 +17,7 @@ from aiogram.types import (
     LabeledPrice,
     PreCheckoutQuery,
 )
+from aiogram.exceptions import TelegramBadRequest
 
 # =========================================================
 # BOOSTORA — configuration
@@ -214,6 +215,48 @@ async def start_handler(message: Message):
     )
 
 
+
+
+@dp.callback_query(F.data == "create_help")
+async def create_help_handler(callback: CallbackQuery):
+    await callback.message.answer(
+        "➕ <b>Создание задания</b>\n\n"
+        "Отправь команду в формате:\n"
+        "<code>/task reaction https://t.me/channel 750 10</code>\n\n"
+        "Или для подписки:\n"
+        "<code>/task subscription https://t.me/channel 900 10</code>\n\n"
+        "Последние два числа — награда за действие и количество мест.",
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "help")
+async def help_handler(callback: CallbackQuery):
+    await callback.message.answer(
+        "ℹ️ <b>Помощь BOOSTORA</b>\n\n"
+        "/start — открыть меню\n"
+        "/task — создать задание\n"
+        "/proof — отправить подтверждение\n\n"
+        "Выбирай задания в разделе «Задания», выполняй их "
+        "и отправляй доказательство владельцу.",
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "ref")
+async def referral_handler(callback: CallbackQuery):
+    me = await callback.bot.get_me()
+    link = f"https://t.me/{me.username}?start=ref_{callback.from_user.id}"
+    await callback.message.answer(
+        "🔗 <b>Твоя реферальная ссылка</b>\n\n"
+        f"<code>{link}</code>\n\n"
+        "Приглашённые пользователи смогут зарегистрироваться по этой ссылке.",
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
 @dp.callback_query(F.data == "profile")
 async def profile_handler(callback: CallbackQuery):
     user = await get_user(callback.from_user.id)
@@ -222,15 +265,19 @@ async def profile_handler(callback: CallbackQuery):
         await callback.answer("Сначала нажми /start", show_alert=True)
         return
 
-    await callback.message.edit_text(
-        "👤 <b>ТВОЙ ПРОФИЛЬ</b>\n\n"
-        f"🆔 ID: <code>{user['user_id']}</code>\n"
-        f"💎 Баланс: <b>{user['balance']:,} BOOST</b>\n"
-        f"⚠️ Предупреждения: {user['warnings']}\n\n"
-        "Добро пожаловать в BOOSTORA!",
-        reply_markup=main_keyboard(),
-        parse_mode="HTML"
-    )
+    try:
+        await callback.message.edit_text(
+            "👤 <b>ТВОЙ ПРОФИЛЬ</b>\n\n"
+            f"🆔 ID: <code>{user['user_id']}</code>\n"
+            f"💎 Баланс: <b>{user['balance']:,} BOOST</b>\n"
+            f"⚠️ Предупреждения: {user['warnings']}\n\n"
+            "Добро пожаловать в BOOSTORA!",
+            reply_markup=main_keyboard(),
+            parse_mode="HTML"
+        )
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
     await callback.answer()
 
 
@@ -518,7 +565,12 @@ async def tasks_handler(callback: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("claim_"))
 async def claim_handler(callback: CallbackQuery):
-    task_id = int(callback.data.split("_")[1])
+    try:
+        task_id = int(callback.data.split("_", 1)[1])
+    except (ValueError, IndexError):
+        await callback.answer("Некорректное задание.", show_alert=True)
+        return
+
     user_id = callback.from_user.id
 
     if await is_banned(user_id):
@@ -526,6 +578,8 @@ async def claim_handler(callback: CallbackQuery):
         return
 
     async with db_connect() as db:
+        # Serialize slot reservation so simultaneous clicks cannot overbook.
+        await db.execute("BEGIN IMMEDIATE")
         cursor = await db.execute(
             "SELECT * FROM tasks WHERE id=? AND status='active'",
             (task_id,)
@@ -533,15 +587,26 @@ async def claim_handler(callback: CallbackQuery):
         task = await cursor.fetchone()
 
         if not task:
+            await db.rollback()
             await callback.answer("Задание недоступно.", show_alert=True)
             return
 
         if task["owner_id"] == user_id:
+            await db.rollback()
             await callback.answer("Нельзя выполнять своё задание.", show_alert=True)
             return
 
-        if task["completed"] >= task["quantity"]:
-            await callback.answer("Все места заняты.", show_alert=True)
+        cursor = await db.execute("""
+            SELECT COUNT(*) AS active_claims
+            FROM claims
+            WHERE task_id=? AND status IN ('claimed', 'submitted')
+        """, (task_id,))
+        active_claims = (await cursor.fetchone())["active_claims"]
+
+        available = task["quantity"] - task["completed"] - active_claims
+        if available <= 0:
+            await db.rollback()
+            await callback.answer("Все места уже заняты.", show_alert=True)
             return
 
         try:
@@ -551,6 +616,7 @@ async def claim_handler(callback: CallbackQuery):
             """, (task_id, user_id))
             await db.commit()
         except aiosqlite.IntegrityError:
+            await db.rollback()
             await callback.answer("Ты уже откликался на это задание.", show_alert=True)
             return
 
