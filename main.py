@@ -179,6 +179,43 @@ async def init_db():
             ON withdrawal_requests(status, id DESC)
         """)
         await db.execute("CREATE INDEX IF NOT EXISTS idx_ledger_user ON ledger(user_id, id DESC)")
+
+        # Legacy user withdrawal requests are closed safely. Any BOOST previously
+        # reserved for a pending request is returned exactly once.
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute("""
+            SELECT id, user_id, amount
+            FROM withdrawal_requests
+            WHERE status='pending'
+            ORDER BY id
+        """)
+        legacy_requests = await cursor.fetchall()
+        for request in legacy_requests:
+            cursor = await db.execute(
+                "SELECT user_id FROM users WHERE user_id=?",
+                (request["user_id"],)
+            )
+            if not await cursor.fetchone():
+                continue
+            cursor = await db.execute("""
+                UPDATE withdrawal_requests
+                SET status='cancelled', updated_at=CURRENT_TIMESTAMP
+                WHERE id=? AND status='pending'
+            """, (request["id"],))
+            if cursor.rowcount != 1:
+                continue
+            await db.execute(
+                "UPDATE users SET balance=balance+? WHERE user_id=?",
+                (request["amount"], request["user_id"])
+            )
+            await db.execute("""
+                INSERT INTO ledger (user_id, amount, reason, reference)
+                VALUES (?, ?, 'withdrawal_release_legacy', ?)
+            """, (
+                request["user_id"],
+                request["amount"],
+                f"legacy_withdrawal:{request['id']}"
+            ))
         await db.commit()
 
 
@@ -1318,78 +1355,49 @@ async def promo_handler(message: Message):
 
 
 
-@dp.message(Command("withdraw"))
-async def withdraw_handler(message: Message):
-    if await is_banned(message.from_user.id):
-        await message.answer("⛔ Доступ ограничен.")
-        return
-    parts = (message.text or "").split()
-    if len(parts) != 2 or not parts[1].isdigit():
-        await message.answer(
-            "Формат: /withdraw СУММА\n"
-            "Заявка резервирует BOOST до отмены или обработки. "
-            "Это пока не отправка денег."
-        )
-        return
-    amount = int(parts[1])
-    if amount < 1 or amount > 100_000_000:
-        await message.answer("Сумма должна быть от 1 до 100 000 000 BOOST.")
-        return
-    status, request_id = await create_withdrawal_request(message.from_user.id, amount)
-    if status == "created":
-        await message.answer(
-            f"📨 Заявка #{request_id} создана на <b>{amount:,} BOOST</b>.\n"
-            "Средства временно зарезервированы. Денежная выплата не отправлена: "
-            "платёжный провайдер ещё не подключён. Отменить заявку: "
-            f"/cancel_withdraw {request_id}",
-            parse_mode="HTML"
-        )
-    elif status == "insufficient":
-        await message.answer("Недостаточно доступных BOOST на балансе.")
-    else:
-        await message.answer("Не удалось создать заявку.")
-
-
-@dp.message(Command("cancel_withdraw"))
-async def cancel_withdraw_handler(message: Message):
-    parts = (message.text or "").split()
-    if len(parts) != 2 or not parts[1].isdigit():
-        await message.answer("Формат: /cancel_withdraw ID")
-        return
-    status, amount = await cancel_withdrawal_request(
-        message.from_user.id, int(parts[1])
-    )
-    if status == "cancelled":
-        await message.answer(
-            f"Заявка отменена. Возвращено {amount:,} BOOST на баланс."
-        )
-    else:
-        await message.answer("Активная заявка не найдена или уже обработана.")
-
-
-@dp.message(Command("withdrawals"))
-async def withdrawals_handler(message: Message):
+@dp.message(Command("finance"))
+async def finance_handler(message: Message):
     if not ADMIN_ID or message.from_user.id != ADMIN_ID:
-        await message.answer("⛔ Команда доступна только администратору.")
+        await message.answer("⛔ Раздел доступен только владельцу.")
         return
+
     async with db_connect() as db:
         cursor = await db.execute("""
-            SELECT id, user_id, amount, created_at
-            FROM withdrawal_requests WHERE status='pending'
-            ORDER BY id ASC LIMIT 30
+            SELECT
+                COUNT(*) AS payments_count,
+                COUNT(DISTINCT user_id) AS buyers_count,
+                COALESCE(SUM(stars), 0) AS stars_received,
+                COALESCE(SUM(boost), 0) AS boost_issued
+            FROM payments
         """)
-        rows = await cursor.fetchall()
-    if not rows:
-        await message.answer("Ожидающих заявок на вывод нет.")
-        return
-    lines = ["📤 <b>Заявки на вывод BOOST</b>"]
-    for row in rows:
-        lines.append(
-            f"#{row['id']} — пользователь <code>{row['user_id']}</code> — "
-            f"{row['amount']:,} BOOST — {escape(row['created_at'])}"
-        )
-    lines.append("\nДеньги автоматически не отправляются. Провайдер ещё не подключён.")
-    await message.answer("\n".join(lines), parse_mode="HTML")
+        totals = await cursor.fetchone()
+        cursor = await db.execute("""
+            SELECT stars, boost, created_at
+            FROM payments
+            ORDER BY id DESC
+            LIMIT 10
+        """)
+        recent = await cursor.fetchall()
+
+    lines = [
+        "👑 <b>ФИНАНСЫ ВЛАДЕЛЬЦА BOOSTORA</b>",
+        "",
+        f"⭐ Получено Telegram Stars: <b>{totals['stars_received']:,}</b>",
+        f"🧾 Успешных платежей: <b>{totals['payments_count']}</b>",
+        f"👥 Покупателей: <b>{totals['buyers_count']}</b>",
+        f"💎 Начислено пользователям: <b>{totals['boost_issued']:,} BOOST</b>",
+        "",
+        "Важно: BOOST — внутренняя валюта пользователей, не деньги.",
+        "Stars учитываются отдельно; этот отчёт не означает, что Stars уже выведены на банковский счёт."
+    ]
+    if recent:
+        lines.extend(["", "<b>Последние пополнения:</b>"])
+        for row in recent:
+            lines.append(
+                f"⭐ {row['stars']} Stars → {row['boost']:,} BOOST "
+                f"({escape(row['created_at'])})"
+            )
+    await message.answer("\\n".join(lines), parse_mode="HTML")
 
 
 @dp.message(Command("backup"))
