@@ -12,6 +12,7 @@ import tempfile
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from datetime import datetime, timezone, timedelta
 
 import aiosqlite
 from aiogram import Bot, Dispatcher, F
@@ -348,6 +349,28 @@ async def init_db():
             await db.execute("ALTER TABLE users ADD COLUMN ban_reason TEXT")
         if "banned_at" not in user_names:
             await db.execute("ALTER TABLE users ADD COLUMN banned_at TEXT")
+        # Additive migrations preserve existing balances and financial history.
+        for column, definition in (
+            ("xp", "INTEGER NOT NULL DEFAULT 0"), ("level", "INTEGER NOT NULL DEFAULT 1"),
+            ("daily_streak", "INTEGER NOT NULL DEFAULT 0"), ("last_daily_date", "TEXT"),
+            ("vip_until", "TEXT"),
+        ):
+            if column not in user_names:
+                await db.execute(f"ALTER TABLE users ADD COLUMN {column} {definition}")
+        await db.execute("""CREATE TABLE IF NOT EXISTS daily_rewards (
+            user_id INTEGER NOT NULL, reward_date TEXT NOT NULL, amount INTEGER NOT NULL,
+            streak INTEGER NOT NULL DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY(user_id,reward_date))""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS promo_codes (
+            code TEXT PRIMARY KEY, amount INTEGER NOT NULL CHECK(amount>0),
+            max_uses INTEGER NOT NULL CHECK(max_uses>0), used_count INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS promo_uses (
+            code TEXT NOT NULL, user_id INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY(code,user_id))""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS user_achievements (
+            user_id INTEGER NOT NULL, achievement TEXT NOT NULL,
+            awarded_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(user_id,achievement))""")
         await db.execute("""CREATE TABLE IF NOT EXISTS channel_campaigns (
             id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL,
             channel_id INTEGER NOT NULL, channel_title TEXT NOT NULL, channel_link TEXT NOT NULL,
@@ -380,6 +403,28 @@ async def record_ledger(db, user_id, amount, operation, description="", referenc
         VALUES (?, ?, ?, ?, ?, ?)""",
         (user_id, amount, balance["balance"], operation, description, reference))
     return cursor.lastrowid
+
+
+def xp_level(total_xp):
+    return max(1, int(math.sqrt(max(0, total_xp) / 100)) + 1)
+
+
+async def award_xp(db, user_id, amount, reason):
+    if amount <= 0:
+        return None
+    row = await (await db.execute("SELECT xp,level FROM users WHERE user_id=?", (user_id,))).fetchone()
+    if not row:
+        return None
+    new_xp = row["xp"] + int(amount)
+    new_level = xp_level(new_xp)
+    await db.execute("UPDATE users SET xp=?,level=? WHERE user_id=?", (new_xp,new_level,user_id))
+    milestones = {2:"level_2",5:"level_5",10:"level_10",20:"level_20",30:"level_30"}
+    for level, achievement in milestones.items():
+        if row["level"] < level <= new_level:
+            await db.execute("INSERT OR IGNORE INTO user_achievements(user_id,achievement) VALUES(?,?)",
+                             (user_id,achievement))
+    return {"xp":new_xp,"level":new_level,"reason":reason}
+
 
 async def log_security_event(user_id, event, details=""):
     try:
@@ -452,6 +497,8 @@ def main_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="👤 Профиль", callback_data="profile"),
          InlineKeyboardButton(text="💎 Пополнить", callback_data="topup")],
+        [InlineKeyboardButton(text="🎁 Ежедневный бонус", callback_data="daily"),
+         InlineKeyboardButton(text="🏆 Рейтинг", callback_data="leaderboard")],
         [InlineKeyboardButton(text="📋 Задания", callback_data="tasks"),
          InlineKeyboardButton(text="🚀 Продвижение каналов", callback_data="channel_market")],
         [InlineKeyboardButton(text="➕ Создать задание", callback_data="create_help")],
@@ -469,6 +516,8 @@ def main_reply_keyboard():
             [KeyboardButton(text="📋 Задания"), KeyboardButton(text="🚀 Продвижение")],
             [KeyboardButton(text="➕ Создать задание"), KeyboardButton(text="📊 Мои задания")],
             [KeyboardButton(text="👤 Профиль"), KeyboardButton(text="💎 Пополнить")],
+            [KeyboardButton(text="🎁 Ежедневный бонус"), KeyboardButton(text="🏆 Рейтинг")],
+            [KeyboardButton(text="🎟 Промокод"), KeyboardButton(text="📈 Статистика")],
             [KeyboardButton(text="🔗 Рефералы"), KeyboardButton(text="🆘 Помощь")],
             [KeyboardButton(text="📜 Правила"), KeyboardButton(text="🔒 Конфиденциальность")],
             [KeyboardButton(text="🏠 Главное меню")],
@@ -641,6 +690,166 @@ async def start_handler(message: Message):
         reply_markup=(admin_reply_keyboard() if is_admin(message.from_user.id) else main_reply_keyboard()), parse_mode="HTML")
 
 
+async def daily_reward_action(user_id):
+    today = datetime.now(timezone.utc).date()
+    today_s, yesterday_s = today.isoformat(), (today-timedelta(days=1)).isoformat()
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        user = await (await db.execute("SELECT daily_streak,last_daily_date,vip_until FROM users WHERE user_id=?",(user_id,))).fetchone()
+        if not user:
+            await db.rollback()
+            return "missing",0,0
+        if await (await db.execute("SELECT 1 FROM daily_rewards WHERE user_id=? AND reward_date=?",(user_id,today_s))).fetchone():
+            await db.rollback()
+            return "claimed",0,user["daily_streak"]
+        streak = user["daily_streak"]+1 if user["last_daily_date"]==yesterday_s else 1
+        vip = bool(user["vip_until"] and user["vip_until"]>datetime.now(timezone.utc).isoformat())
+        reward = int((500+min(streak-1,10)*100)*(1.5 if vip else 1))
+        await db.execute("UPDATE users SET balance=balance+?,daily_streak=?,last_daily_date=? WHERE user_id=?",(reward,streak,today_s,user_id))
+        await record_ledger(db,user_id,reward,"daily_reward",f"Ежедневный бонус · серия {streak} дн.",f"daily:{user_id}:{today_s}")
+        await db.execute("INSERT INTO daily_rewards(user_id,reward_date,amount,streak) VALUES(?,?,?,?)",(user_id,today_s,reward,streak))
+        await award_xp(db,user_id,10+min(streak,10),"daily_reward")
+        await db.commit()
+        return "ok",reward,streak
+
+
+@dp.callback_query(F.data == "daily")
+async def daily_reward_handler(callback: CallbackQuery):
+    status,reward,streak = await daily_reward_action(callback.from_user.id)
+    if status=="ok":
+        await callback.answer(f"+{reward:,} BOOST · серия {streak} дн.",show_alert=True)
+        await safe_edit(callback.message,f"🎁 <b>ЕЖЕДНЕВНАЯ НАГРАДА</b>\n\n+<b>{reward:,} BOOST</b>\n🔥 Серия: <b>{streak} дн.</b>",main_keyboard())
+    elif status=="claimed":
+        await callback.answer(f"Сегодня бонус уже получен. Серия: {streak} дн.",show_alert=True)
+    else:
+        await callback.answer("Сначала запусти /start.",show_alert=True)
+
+
+async def leaderboard_text():
+    async with db_connect() as db:
+        rows=await (await db.execute("SELECT user_id,username,first_name,xp,level FROM users WHERE banned=0 ORDER BY xp DESC,level DESC,joined_at ASC LIMIT 10")).fetchall()
+    if not rows:
+        return "🏆 <b>ТОП BOOSTORA</b>\nПока нет участников."
+    lines=["🏆 <b>ТОП-10 BOOSTORA ПО ОПЫТУ</b>",""]
+    medals=("🥇","🥈","🥉")
+    for i,row in enumerate(rows,1):
+        name="@"+html.escape(row["username"]) if row["username"] else html.escape(row["first_name"] or f"Игрок {row['user_id']}")
+        lines.append(f"{medals[i-1] if i<=3 else str(i)+'.'} {name} · ур. {row['level']} · {row['xp']:,} XP")
+    return "\n".join(lines)
+
+
+@dp.callback_query(F.data == "leaderboard")
+async def leaderboard_handler(callback: CallbackQuery):
+    await safe_edit(callback.message,await leaderboard_text(),main_keyboard())
+    await callback.answer()
+
+
+@dp.message(Command("top"))
+async def top_command(message: Message):
+    await message.answer(await leaderboard_text(),parse_mode="HTML",reply_markup=main_reply_keyboard())
+
+
+@dp.message(Command("stats"))
+async def stats_command(message: Message):
+    uid=message.from_user.id
+    async with db_connect() as db:
+        user=await (await db.execute("SELECT balance,xp,level,daily_streak,vip_until FROM users WHERE user_id=?",(uid,))).fetchone()
+        completed=await (await db.execute("SELECT COUNT(*) AS n FROM claims WHERE worker_id=? AND status='approved'",(uid,))).fetchone()
+        created=await (await db.execute("SELECT COUNT(*) AS n,COALESCE(SUM(completed),0) AS done FROM tasks WHERE owner_id=?",(uid,))).fetchone()
+        spent=await (await db.execute("SELECT COALESCE(SUM(-amount),0) AS n FROM boost_ledger WHERE user_id=? AND amount<0",(uid,))).fetchone()
+    if not user:
+        await message.answer("Сначала нажми /start.")
+        return
+    vip=bool(user["vip_until"] and user["vip_until"]>datetime.now(timezone.utc).isoformat())
+    await message.answer("📈 <b>ТВОЯ СТАТИСТИКА</b>\n\n"
+        f"💎 Баланс: <b>{user['balance']:,} BOOST</b>\n⭐ Опыт: <b>{user['xp']:,} XP</b> · уровень <b>{user['level']}</b>\n"
+        f"🔥 Серия входов: <b>{user['daily_streak']} дн.</b>\n👑 VIP: <b>{'активен' if vip else 'нет'}</b>\n"
+        f"✅ Выполнено: <b>{completed['n']}</b>\n🧩 Создано: <b>{created['n']}</b> · завершено в них: <b>{created['done']}</b>\n"
+        f"💸 Расходы BOOST: <b>{spent['n']:,}</b>",parse_mode="HTML",reply_markup=main_reply_keyboard())
+
+
+@dp.message(Command("promo"))
+async def promo_command(message: Message):
+    p=(message.text or "").split(maxsplit=1)
+    if len(p)!=2:
+        await message.answer("🎟 Формат: /promo КОД")
+        return
+    code=p[1].strip().upper()
+    if not re.fullmatch(r"[A-Z0-9_-]{3,32}",code):
+        await message.answer("Некорректный формат промокода.")
+        return
+    uid=message.from_user.id
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        promo=await (await db.execute("SELECT amount,max_uses,used_count,active FROM promo_codes WHERE code=?",(code,))).fetchone()
+        if not promo or not promo["active"] or promo["used_count"]>=promo["max_uses"]:
+            await db.rollback()
+            await message.answer("Промокод не найден или лимит исчерпан.")
+            return
+        try:
+            await db.execute("INSERT INTO promo_uses(code,user_id) VALUES(?,?)",(code,uid))
+        except aiosqlite.IntegrityError:
+            await db.rollback()
+            await message.answer("Ты уже активировал этот промокод.")
+            return
+        await db.execute("UPDATE promo_codes SET used_count=used_count+1 WHERE code=?",(code,))
+        await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?",(promo["amount"],uid))
+        await record_ledger(db,uid,promo["amount"],"promo_code",f"Активация промокода {code}",code)
+        await db.commit()
+    await message.answer(f"🎉 Начислено <b>+{promo['amount']:,} BOOST</b>.",parse_mode="HTML")
+
+
+@dp.message(Command("makepromo"))
+async def makepromo_command(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    p=(message.text or "").split()
+    if len(p)!=4 or not p[2].isdigit() or not p[3].isdigit() or not re.fullmatch(r"[A-Z0-9_-]{3,32}",p[1].upper()):
+        await message.answer("Формат: /makepromo КОД BOOST ЛИМИТ")
+        return
+    code,amount,uses=p[1].upper(),int(p[2]),int(p[3])
+    if not 1<=amount<=10_000_000 or not 1<=uses<=100_000:
+        await message.answer("BOOST: 1–10 000 000; активации: 1–100 000.")
+        return
+    async with db_connect() as db:
+        try:
+            await db.execute("INSERT INTO promo_codes(code,amount,max_uses) VALUES(?,?,?)",(code,amount,uses))
+            await db.commit()
+        except aiosqlite.IntegrityError:
+            await message.answer("Такой промокод уже существует.")
+            return
+    await message.answer(f"✅ Создан <code>{code}</code>: {amount:,} BOOST · {uses} активаций.",parse_mode="HTML")
+
+
+@dp.message(Command("vip"))
+async def vip_command(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    p=(message.text or "").split()
+    if len(p)!=3 or not p[1].isdigit() or not p[2].isdigit() or not 1<=int(p[2])<=3650:
+        await message.answer("Формат: /vip USER_ID ДНЕЙ (1–3650)")
+        return
+    target,days=int(p[1]),int(p[2])
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        user=await (await db.execute("SELECT vip_until FROM users WHERE user_id=?",(target,))).fetchone()
+        if not user:
+            await db.rollback()
+            await message.answer("Пользователь не найден.")
+            return
+        now=datetime.now(timezone.utc)
+        base=datetime.fromisoformat(user["vip_until"]) if user["vip_until"] and user["vip_until"]>now.isoformat() else now
+        until=(base+timedelta(days=days)).isoformat()
+        await db.execute("UPDATE users SET vip_until=? WHERE user_id=?",(until,target))
+        await db.execute("INSERT INTO security_events(user_id,event,details) VALUES(?,?,?)",(target,"vip_granted",f"days={days}; admin={message.from_user.id}"))
+        await db.commit()
+    await message.answer(f"👑 VIP выдан до {html.escape(until)} для <code>{target}</code>.",parse_mode="HTML")
+    try:
+        await message.bot.send_message(target,f"👑 Тебе выдан VIP на {days} дней. Ежедневный бонус увеличен на 50%.")
+    except Exception:
+        pass
+
+
 @dp.callback_query(F.data == "home")
 async def home_handler(callback: CallbackQuery):
     await safe_edit(callback.message, "✨ <b>BOOSTORA</b>\nВыбери раздел:", main_keyboard())
@@ -653,12 +862,15 @@ async def profile_handler(callback: CallbackQuery):
     if not user:
         await callback.answer("Сначала нажми /start", show_alert=True)
         return
+    vip_active=bool(user["vip_until"] and user["vip_until"]>datetime.now(timezone.utc).isoformat())
+    async with db_connect() as db:
+        achievements=await (await db.execute("SELECT COUNT(*) AS n FROM user_achievements WHERE user_id=?",(user["user_id"],))).fetchone()
     await safe_edit(callback.message,
         "👤 <b>ТВОЙ ПРОФИЛЬ</b>\n\n"
-        f"🆔 ID: <code>{user['user_id']}</code>\n"
-        f"💎 Баланс: <b>{user['balance']:,} BOOST</b>\n"
-        f"⚠️ Предупреждения: {user['warnings']}\n"
-        f"📅 В системе: {html.escape(str(user['joined_at']))}",
+        f"🆔 ID: <code>{user['user_id']}</code>\n💎 Баланс: <b>{user['balance']:,} BOOST</b>\n"
+        f"⭐ Уровень: <b>{user['level']}</b> · {user['xp']:,} XP\n🔥 Серия: <b>{user['daily_streak']} дн.</b>\n"
+        f"👑 VIP: <b>{'активен' if vip_active else 'нет'}</b>\n🏅 Достижений: <b>{achievements['n']}</b>\n"
+        f"⚠️ Предупреждения: {user['warnings']}\n📅 В системе: {html.escape(str(user['joined_at']))}",
         main_keyboard())
     await callback.answer()
 
@@ -857,6 +1069,7 @@ async def channel_verify_handler(callback: CallbackQuery, bot: Bot):
         await record_ledger(db, uid, campaign["reward"], "channel_subscription_reward",
                             f"Награда за подписку на {campaign['channel_title']}",
                             f"channel_campaign:{campaign_id}:user:{uid}")
+        await award_xp(db, uid, 20, "channel_subscription")
         await db.execute("""INSERT INTO channel_campaign_claims(campaign_id,worker_id,status,verified_at)
             VALUES(?,?,'verified',CURRENT_TIMESTAMP)
             ON CONFLICT(campaign_id,worker_id) DO UPDATE SET status='verified',verified_at=CURRENT_TIMESTAMP""",
@@ -1216,7 +1429,8 @@ async def task_wizard_kind(callback: CallbackQuery):
 
 @dp.message(F.text.in_({
     "📋 Задания", "🚀 Продвижение", "➕ Создать задание", "📊 Мои задания",
-    "👤 Профиль", "💎 Пополнить", "🔗 Рефералы", "🆘 Помощь",
+    "👤 Профиль", "💎 Пополнить", "🎁 Ежедневный бонус", "🏆 Рейтинг",
+    "🎟 Промокод", "📈 Статистика", "🔗 Рефералы", "🆘 Помощь",
     "📜 Правила", "🔒 Конфиденциальность", "🏠 Главное меню",
     "📨 Обращения", "🛠 Админ-панель", "💰 Финансы", "💳 Платежи",
     "🎁 Начислить BOOST", "✖️ Отменить ответ"
@@ -1250,6 +1464,16 @@ async def reply_menu_router(message: Message, bot: Bot):
         await message.answer("➕ <b>Создание задания</b>\nВыбери тип задания и следуй шагам мастера.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Начать создание", callback_data="create_help")]]), parse_mode="HTML")
     elif label == "📊 Мои задания":
         await message.answer("📊 <b>Управление заданиями</b>\nПросматривай свои кампании, ставь их на паузу, возобновляй или отменяй.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть мои задания", callback_data="task_owner_list")]]), parse_mode="HTML")
+    elif label == "🎁 Ежедневный бонус":
+        status,reward,streak=await daily_reward_action(uid)
+        await message.answer(f"🎁 +{reward:,} BOOST · серия {streak} дн." if status=="ok" else
+                             f"Сегодня бонус уже получен. Серия: {streak} дн." if status=="claimed" else "Сначала нажми /start.")
+    elif label == "🏆 Рейтинг":
+        await message.answer(await leaderboard_text(),parse_mode="HTML")
+    elif label == "🎟 Промокод":
+        await message.answer("🎟 Для активации отправь команду: /promo КОД")
+    elif label == "📈 Статистика":
+        await stats_command(message)
     elif label == "💎 Пополнить":
         await message.answer("💎 <b>Пополнение BOOST</b>\nВыбери пакет Telegram Stars. Платёж поступает владельцу сервиса, BOOST зачисляется на твой внутренний баланс.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Выбрать пакет", callback_data="topup")]]), parse_mode="HTML")
     elif label == "🔗 Рефералы":
@@ -2306,6 +2530,7 @@ async def review_claim(callback: CallbackQuery, bot: Bot, approve: bool):
             await record_ledger(db, worker_id, task["reward"], "task_reward",
                                 f"Награда за выполнение задания #{task_id}",
                                 f"claim:{claim['id']}")
+            await award_xp(db, worker_id, max(10,min(100,task["reward"]//100)), "task_approved")
             completed = task["completed"] + 1
             remaining = task["remaining_budget"] - task["reward"]
             status = "completed" if completed >= task["quantity"] else "active"
@@ -2610,7 +2835,7 @@ async def admin_handler(message: Message):
         "Выбери действие кнопкой ниже.\n\n"
         "Команды: /finance, /payments, /give USER_ID BOOST, /ledger USER_ID, "
         "/user USER_ID, /ban USER_ID, /unban USER_ID, /security, /appeals, "
-        "/backup, /broadcast ТЕКСТ",
+        "/backup, /broadcast ТЕКСТ, /makepromo КОД BOOST ЛИМИТ, /vip USER_ID ДНЕЙ",
         reply_markup=kb, parse_mode="HTML")
 
 
