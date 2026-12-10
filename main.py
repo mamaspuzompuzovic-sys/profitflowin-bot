@@ -405,7 +405,15 @@ async def topup_handler(callback: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("buy_"))
 async def buy_handler(callback: CallbackQuery, bot: Bot):
-    stars = int(callback.data.split("_")[1])
+    try:
+        stars = int(callback.data.split("_", 1)[1])
+    except (ValueError, IndexError):
+        await callback.answer("Некорректный пакет.", show_alert=True)
+        return
+
+    if await is_banned(callback.from_user.id):
+        await callback.answer("Доступ ограничен.", show_alert=True)
+        return
 
     if stars not in STAR_PACKAGES:
         await callback.answer("Неизвестный пакет.", show_alert=True)
@@ -444,7 +452,11 @@ async def pre_checkout_handler(query: PreCheckoutQuery):
         await query.answer(ok=False, error_message="Ошибка пакета.")
         return
 
-    if stars not in STAR_PACKAGES or query.total_amount != stars:
+    if (
+        stars not in STAR_PACKAGES
+        or query.total_amount != stars
+        or query.currency != "XTR"
+    ):
         await query.answer(
             ok=False,
             error_message="Сумма платежа не совпадает."
@@ -460,7 +472,11 @@ async def successful_payment_handler(message: Message):
     stars = payment.total_amount
     boost = STAR_PACKAGES.get(stars)
 
-    if not boost or payment.currency != "XTR":
+    if (
+        not boost
+        or payment.currency != "XTR"
+        or payment.invoice_payload != f"boostora_topup_{stars}"
+    ):
         await message.answer("⚠️ Не удалось распознать платёж.")
         return
 
@@ -485,10 +501,14 @@ async def successful_payment_handler(message: Message):
             VALUES (?, ?, ?, ?)
         """, (message.from_user.id, charge_id, stars, boost))
 
-        await db.execute("""
+        cursor = await db.execute("""
             UPDATE users SET balance=balance+?
             WHERE user_id=?
         """, (boost, message.from_user.id))
+        if cursor.rowcount == 0:
+            await db.rollback()
+            await message.answer("Сначала зарегистрируйся командой /start, затем обратись в поддержку по этому платежу.")
+            return
         await db.execute("""
             INSERT INTO ledger (user_id, amount, reason, reference)
             VALUES (?, ?, 'stars_topup', ?)
