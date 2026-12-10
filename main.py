@@ -427,6 +427,7 @@ async def init_db():
             starts_at TEXT NOT NULL,
             ends_at TEXT NOT NULL,
             reward INTEGER NOT NULL,
+            existing_grants_done INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )""")
         campaign_start = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -437,6 +438,27 @@ async def init_db():
             (campaign_start.strftime("%Y-%m-%d %H:%M:%S"),
              campaign_end.strftime("%Y-%m-%d %H:%M:%S"))
         )
+        # Grant existing users once. The marker prevents repeated grants after restarts.
+        campaign_state = await (await db.execute(
+            "SELECT existing_grants_done FROM growth_campaigns WHERE id=1"
+        )).fetchone()
+        if campaign_state and not campaign_state["existing_grants_done"]:
+            await db.commit()
+            await db.execute("BEGIN IMMEDIATE")
+            existing_users = await (await db.execute(
+                "SELECT user_id FROM users WHERE banned=0 ORDER BY user_id"
+            )).fetchall()
+            for existing in existing_users:
+                await credit_growth_reward(
+                    db, existing["user_id"],
+                    f"new_user_campaign_10d:{existing['user_id']}",
+                    "new_user_campaign", 10000,
+                    "Акция «Стартовый BOOST» — разовое начисление действующему пользователю",
+                    referred_id=existing["user_id"]
+                )
+            await db.execute(
+                "UPDATE growth_campaigns SET existing_grants_done=1 WHERE id=1"
+            )
         await db.execute("CREATE INDEX IF NOT EXISTS idx_growth_referrals ON growth_reward_events(referrer_id,reward_type,created_at)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_growth_recipient ON growth_reward_events(recipient_id,created_at)")
         await db.execute("""CREATE TABLE IF NOT EXISTS referral_partner_candidates (
@@ -606,7 +628,8 @@ async def activate_new_user_rewards(db, user_id):
            JOIN users u ON u.user_id=?
            WHERE c.id=1
              AND datetime(u.joined_at)>=datetime(c.starts_at)
-             AND datetime(u.joined_at)<datetime(c.ends_at)""",
+             AND datetime(u.joined_at)<datetime(c.ends_at)
+             AND datetime('now')<datetime(c.ends_at)""",
         (user_id,)
     )).fetchone()
     if campaign and await credit_growth_reward(
@@ -1067,7 +1090,7 @@ async def start_handler(message: Message):
     )
     campaign_note = (
         "\n\n🚀 <b>АКЦИЯ «СТАРТОВЫЙ BOOST»</b>\n"
-        "Получи <b>10 000 BOOST</b> на развитие своего Telegram-проекта! "
+        "Каждый новый участник получает <b>10 000 BOOST</b> на развитие своего Telegram-проекта. "
         "Бонус будет начислен после принятия правил. Акция действует 10 дней."
         if registration.get("campaign_eligible") else ""
     )
