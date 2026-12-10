@@ -1429,15 +1429,15 @@ async def channel_verify_handler(callback: CallbackQuery, bot: Bot):
         status = "completed" if completed >= campaign["quantity"] else "active"
         await db.execute("UPDATE channel_campaigns SET completed=?,remaining_budget=?,status=? WHERE id=?",
                          (completed, remaining, status, campaign_id))
-        referral_notifications = await mark_user_first_task(db, uid)
+        referral_notifications.extend(await mark_user_first_task(db, uid))
         await db.commit()
     for recipient_id, amount, reason in referral_notifications:
         try:
-            await bot.send_message(
-                recipient_id,
-                f"{reason}! Начислено <b>+{amount:,} BOOST</b>.",
-                parse_mode="HTML"
+            notification_text = (
+                f"{reason}! Начислено <b>+{amount:,} BOOST</b>."
+                if amount else f"{reason}."
             )
+            await bot.send_message(recipient_id, notification_text, parse_mode="HTML")
         except Exception:
             log.info("Growth reward notification could not be delivered")
     await callback.answer(f"Подписка подтверждена! +{campaign['reward']:,} BOOST", show_alert=True)
@@ -2977,8 +2977,17 @@ async def task_subscription_verify_handler(callback: CallbackQuery, bot: Bot):
             await callback.answer("Доступ ограничен.", show_alert=True)
             return
         await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (task["reward"], uid))
+        earning_ref = f"claim:{claim['id']}"
         await record_ledger(db, uid, task["reward"], "task_reward",
-                            f"Награда за подписку по заданию #{task_id}", f"claim:{claim['id']}")
+                            f"Награда за подписку по заданию #{task_id}", earning_ref)
+        partner_commission = await apply_referral_partner_commission(
+            db, uid, task["reward"], earning_ref
+        )
+        if partner_commission:
+            referral_notifications.append((
+                partner_commission[0], partner_commission[1],
+                f"💸 Партнёрская комиссия 5% за активность друга {uid}"
+            ))
         completed = task["completed"] + 1
         remaining = task["remaining_budget"] - task["reward"]
         status = "completed" if completed >= task["quantity"] else "active"
@@ -3117,11 +3126,11 @@ async def review_claim(callback: CallbackQuery, bot: Bot, approve: bool):
         await db.commit()
     for recipient_id, amount, reason in referral_notifications:
         try:
-            await bot.send_message(
-                recipient_id,
-                f"{reason}! Начислено <b>+{amount:,} BOOST</b>.",
-                parse_mode="HTML"
+            notification_text = (
+                f"{reason}! Начислено <b>+{amount:,} BOOST</b>."
+                if amount else f"{reason}."
             )
+            await bot.send_message(recipient_id, notification_text, parse_mode="HTML")
         except Exception:
             log.info("Growth reward notification could not be delivered")
     try:
