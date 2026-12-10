@@ -988,8 +988,8 @@ async def task_wizard_text_input(message: Message, bot: Bot):
                 return
             state.update(stage="amount", user_id=target_id)
             await message.answer(
-                f"👤 Пользователь: <code>{target_id}</code>\\n"
-                f"Текущий баланс: <b>{target['balance']:,} BOOST</b>\\n\\n"
+                f"👤 Пользователь: <code>{target_id}</code>\n"
+                f"Текущий баланс: <b>{target['balance']:,} BOOST</b>\n\n"
                 "Теперь отправь сумму для начисления (целое число от 1 до 1 000 000 000 000).",
                 parse_mode="HTML")
             return
@@ -1013,11 +1013,11 @@ async def task_wizard_text_input(message: Message, bot: Bot):
                 [InlineKeyboardButton(text="✖️ Отмена", callback_data="admin_give_cancel")],
             ])
             await message.answer(
-                "🧾 <b>ПРОВЕРЬ НАЧИСЛЕНИЕ</b>\\n\\n"
-                f"Пользователь: <code>{target_id}</code>\\n"
-                f"Текущий баланс: <b>{target['balance']:,} BOOST</b>\\n"
-                f"Начислить: <b>+{amount:,} BOOST</b>\\n"
-                f"После операции: <b>{target['balance'] + amount:,} BOOST</b>\\n\\n"
+                "🧾 <b>ПРОВЕРЬ НАЧИСЛЕНИЕ</b>\n\n"
+                f"Пользователь: <code>{target_id}</code>\n"
+                f"Текущий баланс: <b>{target['balance']:,} BOOST</b>\n"
+                f"Начислить: <b>+{amount:,} BOOST</b>\n"
+                f"После операции: <b>{target['balance'] + amount:,} BOOST</b>\n\n"
                 "Подтверди операцию кнопкой ниже.",
                 reply_markup=kb, parse_mode="HTML")
             return
@@ -1575,11 +1575,11 @@ async def admin_handler(message: Message):
         [InlineKeyboardButton(text="📒 Проверить журнал", callback_data="admin_ledger_prompt")],
     ])
     await message.answer(
-        "🛡 <b>BOOSTORA ADMIN</b>\\n\\n"
-        f"Пользователей: {users['n']}\\nЗаданий: {tasks['n']}\\n"
-        f"Получено Stars: {payments['n']} ⭐\\n"
-        f"Суммарные балансы: {balances['n']:,} BOOST\\n\\n"
-        "Выбери действие кнопкой ниже.\\n\\n"
+        "🛡 <b>BOOSTORA ADMIN</b>\n\n"
+        f"Пользователей: {users['n']}\nЗаданий: {tasks['n']}\n"
+        f"Получено Stars: {payments['n']} ⭐\n"
+        f"Суммарные балансы: {balances['n']:,} BOOST\n\n"
+        "Выбери действие кнопкой ниже.\n\n"
         "Команды: /finance, /payments, /give USER_ID BOOST, /ledger USER_ID, "
         "/user USER_ID, /ban USER_ID, /unban USER_ID, /security, /appeals, "
         "/backup, /broadcast ТЕКСТ",
@@ -1594,7 +1594,7 @@ async def admin_give_start_handler(callback: CallbackQuery):
     admin_give_states[callback.from_user.id] = {"stage": "user"}
     await safe_edit(
         callback.message,
-        "➕ <b>НАЧИСЛЕНИЕ BOOST · ШАГ 1/2</b>\\n\\n"
+        "➕ <b>НАЧИСЛЕНИЕ BOOST · ШАГ 1/2</b>\n\n"
         "Отправь Telegram ID пользователя, которому нужно начислить BOOST.",
         InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="✖️ Отмена", callback_data="admin_give_cancel")
@@ -1653,17 +1653,17 @@ async def admin_give_confirm_handler(callback: CallbackQuery, bot: Bot):
     try:
         await bot.send_message(
             target_id,
-            f"🎁 Тебе начислено <b>+{amount:,} BOOST</b>.\\n"
+            f"🎁 Тебе начислено <b>+{amount:,} BOOST</b>.\n"
             f"Текущий баланс: <b>{new_balance:,} BOOST</b>",
             parse_mode="HTML")
     except Exception:
         log.info("Could not notify credited user_id=%s about admin credit", target_id)
     await safe_edit(
         callback.message,
-        "✅ <b>BOOST УСПЕШНО НАЧИСЛЕНЫ</b>\\n\\n"
-        f"Пользователь: <code>{target_id}</code>\\n"
-        f"Начислено: <b>+{amount:,} BOOST</b>\\n"
-        f"Новый баланс: <b>{new_balance:,} BOOST</b>\\n\\n"
+        "✅ <b>BOOST УСПЕШНО НАЧИСЛЕНЫ</b>\n\n"
+        f"Пользователь: <code>{target_id}</code>\n"
+        f"Начислено: <b>+{amount:,} BOOST</b>\n"
+        f"Новый баланс: <b>{new_balance:,} BOOST</b>\n\n"
         "Операция сохранена в журнале BOOST и журнале безопасности.",
         InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="➕ Начислить ещё", callback_data="admin_give_start"),
@@ -1677,7 +1677,7 @@ async def admin_open_handler(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
         await callback.answer("⛔ Только владелец бота.", show_alert=True)
         return
-    await safe_edit(callback.message, "🛡 <b>BOOSTORA ADMIN</b>\\nВыбери действие:", InlineKeyboardMarkup(inline_keyboard=[
+    await safe_edit(callback.message, "🛡 <b>BOOSTORA ADMIN</b>\nВыбери действие:", InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="➕ Начислить BOOST", callback_data="admin_give_start")],
         [InlineKeyboardButton(text="📊 Финансы", callback_data="admin_open_finance"),
          InlineKeyboardButton(text="💳 Платежи", callback_data="admin_open_payments")],
