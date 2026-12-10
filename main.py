@@ -1979,7 +1979,7 @@ async def task_wizard_kind(callback: CallbackQuery):
         "🔗 <b>ШАГ 2/5 · ССЫЛКА</b>\n\n"
         + {
             "subscription": "Отправь публичную ссылку на канал. BOOSTORA должен быть администратором.",
-            "views": "Отправь ссылку на конкретный пост https://t.me/channel/123. Бот отправит его копию в чат исполнителя. Telegram не сообщает боту факт прочтения.",
+            "views": "Отправь ссылку на конкретный пост https://t.me/channel/123. BOOSTORA должен быть администратором канала, чтобы доставить копию поста исполнителю. Telegram не сообщает боту факт прочтения.",
             "reaction": "Отправь ссылку на публикацию. Подтверждение — скриншот реакции.",
             "group": "Отправь публичную ссылку на группу. Добавь BOOSTORA администратором для проверки вступления.",
             "bot": "Отправь ссылку на стороннего бота. Исполнитель нажмёт Start, пройдёт капчу и пришлёт скриншот.",
@@ -2296,7 +2296,7 @@ async def task_wizard_text_input(message: Message, bot: Bot):
         if not re.fullmatch(r"https?://\S+", link) or len(link) > 500:
             await message.answer("Отправь корректную ссылку, начинающуюся с http:// или https://.")
             return
-        if draft["kind"] in ("subscription", "group", "boost"):
+        if draft["kind"] in ("subscription", "group", "boost", "views"):
             try:
                 await resolve_public_channel(bot, link)
             except (ValueError, PermissionError) as exc:
@@ -2491,7 +2491,7 @@ async def create_task_handler(message: Message):
     if not re.fullmatch(r"https?://\S+", link) or len(link) > 500:
         await message.answer("Укажи корректную ссылку http:// или https://.")
         return
-    if kind in ("subscription", "group", "boost"):
+    if kind in ("subscription", "group", "boost", "views"):
         try:
             await resolve_public_channel(message.bot, link)
         except (ValueError, PermissionError) as exc:
