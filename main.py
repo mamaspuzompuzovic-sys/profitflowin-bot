@@ -144,6 +144,19 @@ def back_keyboard():
 def is_admin(user_id):
     return ADMIN_ID > 0 and user_id == ADMIN_ID
 
+def parse_topup_invoice(payload):
+    """Return the configured Stars package, or None for an invalid invoice payload."""
+    if not isinstance(payload, str):
+        return None
+    parts = payload.split("_")
+    if len(parts) != 3 or parts[:2] != ["boostora", "topup"]:
+        return None
+    try:
+        stars = int(parts[2])
+    except (TypeError, ValueError):
+        return None
+    return stars if stars in STAR_PACKAGES else None
+
 
 @dp.message(CommandStart())
 async def start_handler(message: Message):
@@ -223,13 +236,8 @@ async def buy_handler(callback: CallbackQuery, bot: Bot):
 
 @dp.pre_checkout_query()
 async def pre_checkout_handler(query: PreCheckoutQuery):
-    parts = query.invoice_payload.split("_")
-    valid = (len(parts) == 3 and parts[:2] == ["boostora", "topup"])
-    try:
-        stars = int(parts[2]) if valid else 0
-    except ValueError:
-        stars = 0
-    if stars not in STAR_PACKAGES or query.total_amount != stars or query.currency != "XTR":
+    stars = parse_topup_invoice(query.invoice_payload)
+    if stars is None or query.total_amount != stars or query.currency != "XTR":
         await query.answer(ok=False, error_message="Платёж не прошёл проверку.")
         return
     await query.answer(ok=True)
@@ -239,9 +247,11 @@ async def pre_checkout_handler(query: PreCheckoutQuery):
 async def successful_payment_handler(message: Message, bot: Bot):
     payment = message.successful_payment
     stars = payment.total_amount
+    payload_stars = parse_topup_invoice(payment.invoice_payload)
     boost = STAR_PACKAGES.get(stars)
-    if not boost or payment.currency != "XTR":
-        await message.answer("⚠️ Не удалось распознать платёж. Обратись в поддержку.")
+    if not boost or payload_stars != stars or payment.currency != "XTR":
+        log.warning("Rejected invalid successful payment update for user_id=%s", message.from_user.id)
+        await message.answer("⚠️ Не удалось проверить платёж. Обратись в поддержку.")
         return
     await register_user(message.from_user.id, message.from_user.username,
                         message.from_user.first_name)
