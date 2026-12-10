@@ -423,40 +423,6 @@ async def channel_home_handler(callback: CallbackQuery):
     await callback.answer()
 
 
-@dp.message(F.text & ~F.text.startswith("/"))
-async def channel_link_input_handler(message: Message, bot: Bot):
-    uid = message.from_user.id if message.from_user else None
-    if uid not in channel_create_waiters:
-        return
-    channel_create_waiters.discard(uid)
-    link = (message.text or "").strip()
-    match = re.fullmatch(r"https?://(?:www\.)?t\.me/([A-Za-z0-9_]{5,})/?", link)
-    if not match:
-        await message.answer("Нужна публичная ссылка вида https://t.me/channel. Начни подключение заново.")
-        return
-    try:
-        chat = await bot.get_chat("@" + match.group(1))
-        me = await bot.get_me()
-        member = await bot.get_chat_member(chat.id, me.id)
-        if member.status != "administrator":
-            await message.answer("❌ Бот не администратор канала. Добавь его администратором и повтори подключение.")
-            return
-    except Exception:
-        await message.answer("❌ Не удалось проверить канал. Проверь публичную ссылку и права бота.")
-        return
-    channel_pending[uid] = (chat.id, chat.title or match.group(1), link)
-    await message.answer(
-        "✅ <b>КАНАЛ ПОДКЛЮЧЁН</b>\n"
-        f"Канал: <b>{html.escape(chat.title or match.group(1))}</b>\n"
-        "Права администратора подтверждены.\n\n"
-        f"Награда исполнителю: {CHANNEL_SUB_REWARD:,} BOOST за подписку.\nВыбери цель кампании:",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=f"{n} подписчиков", callback_data=f"channel_pack_{n}")]
-            for n in CHANNEL_PACKAGES
-        ] + [[InlineKeyboardButton(text="⬅️ Отмена", callback_data="channel_home")]]))
-
-
 @dp.callback_query(F.data.startswith("channel_pack_"))
 async def channel_pack_handler(callback: CallbackQuery, bot: Bot):
     try:
@@ -971,8 +937,38 @@ async def task_wizard_kind(callback: CallbackQuery):
 
 
 @dp.message(F.text & ~F.text.startswith("/"))
-async def task_wizard_text_input(message: Message):
+async def task_wizard_text_input(message: Message, bot: Bot):
     if not message.from_user or (message.text or "").startswith("/"):
+        return
+    uid = message.from_user.id
+    if uid in channel_create_waiters:
+        channel_create_waiters.discard(uid)
+        link = (message.text or "").strip()
+        match = re.fullmatch(r"https?://(?:www\.)?t\.me/([A-Za-z0-9_]{5,})/?", link)
+        if not match:
+            await message.answer("Нужна публичная ссылка вида https://t.me/channel. Начни подключение заново.")
+            return
+        try:
+            chat = await bot.get_chat("@" + match.group(1))
+            me = await bot.get_me()
+            member = await bot.get_chat_member(chat.id, me.id)
+            if member.status != "administrator":
+                await message.answer("❌ Бот не администратор канала. Добавь его администратором и повтори подключение.")
+                return
+        except Exception:
+            await message.answer("❌ Не удалось проверить канал. Проверь публичную ссылку и права бота.")
+            return
+        channel_pending[uid] = (chat.id, chat.title or match.group(1), link)
+        await message.answer(
+            "✅ <b>КАНАЛ ПОДКЛЮЧЁН</b>\n"
+            f"Канал: <b>{html.escape(chat.title or match.group(1))}</b>\n"
+            "Права администратора подтверждены.\n\n"
+            f"Награда исполнителю: {CHANNEL_SUB_REWARD:,} BOOST за подписку.\nВыбери цель кампании:",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=f"{n} подписчиков", callback_data=f"channel_pack_{n}")]
+                for n in CHANNEL_PACKAGES
+            ] + [[InlineKeyboardButton(text="⬅️ Отмена", callback_data="channel_home")]]))
         return
     draft = await get_task_draft(message.from_user.id)
     if not draft:
