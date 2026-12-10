@@ -1,0 +1,28 @@
+name: Validate BOOSTORA
+
+on:
+  push:
+    branches:
+      - boostora-2.0
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Check Python syntax
+        run: python -m py_compile main.py
+      - name: Smoke-test application import
+        run: python -c "import main; print('BOOSTORA import OK')"
+      - name: Run SQLite regression tests
+        run: pytest -q
