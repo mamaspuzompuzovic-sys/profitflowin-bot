@@ -1052,8 +1052,9 @@ def main_keyboard():
         [InlineKeyboardButton(text="➕ Создать задание", callback_data="create_help")],
         [InlineKeyboardButton(text="📊 Мои задания", callback_data="task_owner_list")],
         [InlineKeyboardButton(text="🎟 Промокоды", callback_data="promo_menu")],
-        [InlineKeyboardButton(text="🔗 Рефералы", callback_data="ref"),
+        [InlineKeyboardButton(text="📖 Инструкция", callback_data="guide"),
          InlineKeyboardButton(text="ℹ️ Помощь", callback_data="help")],
+        [InlineKeyboardButton(text="🔗 Рефералы", callback_data="ref")],
         [InlineKeyboardButton(text="📜 Правила", callback_data="terms_show"),
          InlineKeyboardButton(text="🔒 Конфиденциальность", callback_data="privacy_show")],
     ])
@@ -1069,7 +1070,8 @@ def main_reply_keyboard():
             [KeyboardButton(text="🎁 Ежедневный бонус"), KeyboardButton(text="🏆 Рейтинг")],
             [KeyboardButton(text="🎟 Промокоды"), KeyboardButton(text="📈 Статистика")],
             [KeyboardButton(text="🏅 Достижения")],
-            [KeyboardButton(text="🔗 Рефералы"), KeyboardButton(text="🆘 Помощь")],
+            [KeyboardButton(text="🔗 Рефералы"), KeyboardButton(text="📖 Инструкция")],
+            [KeyboardButton(text="🆘 Помощь")],
             [KeyboardButton(text="📜 Правила"), KeyboardButton(text="🔒 Конфиденциальность")],
             [KeyboardButton(text="🏠 Главное меню")],
         ],
@@ -2763,13 +2765,13 @@ async def task_wizard_text_input(message: Message, bot: Bot):
             vip_priority = bool(vip_row and vip_row["vip_until"] and
                                 vip_row["vip_until"] > datetime.now(timezone.utc).isoformat())
             notification = (
-                ("👑 <b>VIP · ПРИОРИТЕТНО</b>\\n" if vip_priority else "") +
+                ("👑 <b>VIP · ПРИОРИТЕТНО</b>\n" if vip_priority else "") +
                 ("📨 <b>НОВОЕ ОБРАЩЕНИЕ В BOOSTORA</b>" if not active_thread else
-                 f"💬 <b>НОВОЕ СООБЩЕНИЕ · ОБРАЩЕНИЕ #{thread_id}</b>") + "\\n"
-                f"Пользователь: {html.escape(message.from_user.full_name or 'не указано')}\\n"
-                f"Telegram ID: <code>{uid}</code>\\n"
-                f"Username: {html.escape(username)}\\n\\n"
-                f"<b>Сообщение:</b>\\n{html.escape(body)}"
+                 f"💬 <b>НОВОЕ СООБЩЕНИЕ · ОБРАЩЕНИЕ #{thread_id}</b>") + "\n"
+                f"Пользователь: {html.escape(message.from_user.full_name or 'не указано')}\n"
+                f"Telegram ID: <code>{uid}</code>\n"
+                f"Username: {html.escape(username)}\n\n"
+                f"<b>Сообщение:</b>\n{html.escape(body)}"
             )
             admin_kb = InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="↩️ Ответить", callback_data=f"support_reply_{thread_id}"),
@@ -4373,8 +4375,8 @@ async def support_reply_start_handler(callback: CallbackQuery):
         await callback.answer("Обращение уже закрыто или не найдено.", show_alert=True)
         return
     await callback.message.answer(
-        f"↩️ <b>Ответ на обращение #{thread_id}</b>\\n"
-        f"Пользователь ID: <code>{thread['user_id']}</code>\\n\\n"
+        f"↩️ <b>Ответ на обращение #{thread_id}</b>\n"
+        f"Пользователь ID: <code>{thread['user_id']}</code>\n\n"
         "Напиши следующим сообщением текст ответа. Он будет доставлен пользователю через BOOSTORA."
     )
     await callback.answer("Режим ответа включён.")
@@ -4437,6 +4439,46 @@ async def help_reply_handler(callback: CallbackQuery):
     await callback.answer()
 
 
+GUIDE_TEXT = (
+    "📖 <b>КАК ПОЛЬЗОВАТЬСЯ BOOSTORA</b>\n\n"
+    "<b>Что это?</b> BOOSTORA помогает продвигать Telegram-проекты через задания. "
+    "Выполняй задания других участников и получай внутренние BOOST или запускай собственное продвижение.\n\n"
+    "<b>Как заработать BOOST</b>\n"
+    "• Открой «Задания» и выбери подходящее.\n"
+    "• Доступны подписки, просмотры, реакции, группы, боты и Boost.\n"
+    "• Выполни условия карточки и отправь подтверждение, если бот его запросит.\n"
+    "• Забирай ежедневный бонус, активируй промокоды и приглашай друзей.\n\n"
+    "<b>Как продвинуть свой проект</b>\n"
+    "• Нажми «Создать задание» или «Продвижение каналов».\n"
+    "• Выбери тип, добавь ссылку, количество и награду.\n"
+    "• Проверь расчёт и подтверди публикацию.\n"
+    "• В «Мои задания» можно следить за результатами, ставить кампанию на паузу, "
+    "возобновлять её или отменять. При отмене возвращается неиспользованный резерв.\n\n"
+    "<b>Баланс и возможности</b>\n"
+    "• «Профиль» — баланс, уровень и статистика.\n"
+    "• «Пополнить» — покупка BOOST через Telegram Stars.\n"
+    "• «VIP» и «Магазин BOOST» — дополнительные возможности и оформление профиля.\n"
+    "• «Рефералы» — ссылка и награды за приглашения; «Промокоды» — ввод кодов из BOOSTORA News.\n\n"
+    "<b>Важно</b>\n"
+    "BOOST — внутренняя валюта платформы, это не реальные деньги. Вывод BOOST пользователям не предусмотрен. "
+    "Для доступа нужно быть подписанным на канал @BOOSTORANEWS и вступить в группу обсуждения. "
+    "Для автоматической проверки подписок в своей кампании добавь BOOSTORA администратором канала.\n\n"
+    "Если нужна помощь, открой «Помощь» и напиши администраторам. "
+    "Перед использованием также ознакомься с разделом «Правила»."
+)
+
+
+@dp.callback_query(F.data == "guide")
+async def guide_callback_handler(callback: CallbackQuery):
+    await safe_edit(callback.message, GUIDE_TEXT, main_keyboard())
+    await callback.answer()
+
+
+@dp.message(F.text == "📖 Инструкция")
+async def guide_message_handler(message: Message):
+    await message.answer(GUIDE_TEXT, parse_mode="HTML", reply_markup=main_reply_keyboard())
+
+
 @dp.callback_query(F.data == "help")
 async def help_handler(callback: CallbackQuery):
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -4476,9 +4518,9 @@ async def help_telegram_handler(callback: CallbackQuery):
 @dp.callback_query(F.data == "help_email")
 async def help_email_handler(callback: CallbackQuery):
     await safe_edit(callback.message,
-        "📧 <b>ПОМОЩЬ ПО ЭЛЕКТРОННОЙ ПОЧТЕ</b>\\n\\n"
-        "Адрес: <code>boostora.help@gmail.com</code>\\n"
-        "Открой создание письма кнопкой ниже или скопируй адрес вручную. Укажи Telegram ID или username и опиши вопрос.\\n\\n"
+        "📧 <b>ПОМОЩЬ ПО ЭЛЕКТРОННОЙ ПОЧТЕ</b>\n\n"
+        "Адрес: <code>boostora.help@gmail.com</code>\n"
+        "Открой создание письма кнопкой ниже или скопируй адрес вручную. Укажи Telegram ID или username и опиши вопрос.\n\n"
         "⏱ Ориентировочное время ответа — до 3 часов.",
         InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="✉️ Открыть Gmail", url="https://mail.google.com/mail/?view=cm&fs=1&to=boostora.help@gmail.com")],
