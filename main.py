@@ -43,7 +43,7 @@ STAR_PACKAGES = {stars: stars * 1_550 for stars in (
     2_250, 2_500, 2_750, 3_000, 3_250, 3_500, 3_750,
     4_000, 4_250, 4_500, 4_750, 5_000
 )}
-MIN_REWARD = {"reaction": 750, "subscription": 900, "views": 500, "group": 900, "bot": 750, "boost": 1_500}
+MIN_REWARD = {"reaction": 750, "subscription": 900, "views": 110, "group": 900, "bot": 750, "boost": 1_500}
 TASK_KIND_LABELS = {"subscription":"➕ Подписки","views":"👁 Просмотры","reaction":"👍 Реакции","group":"👥 Группы","bot":"🤖 Боты","boost":"🚀 Boost"}
 TASK_KIND_SHORT = {"subscription":"➕","views":"👁","reaction":"👍","group":"👥","bot":"🤖","boost":"🚀"}
 MAX_TASKS_PER_USER = 20
