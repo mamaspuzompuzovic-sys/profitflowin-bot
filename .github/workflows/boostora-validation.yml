@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - boostora-growth-system
+      - boostora-vip-subscriptions
   pull_request:
     branches:
       - main
