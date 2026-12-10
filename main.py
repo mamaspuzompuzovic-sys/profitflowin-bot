@@ -206,6 +206,21 @@ async def init_db():
             await db.execute("ALTER TABLE users ADD COLUMN ban_reason TEXT")
         if "banned_at" not in user_names:
             await db.execute("ALTER TABLE users ADD COLUMN banned_at TEXT")
+        await db.execute("""CREATE TABLE IF NOT EXISTS channel_campaigns (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL,
+            channel_id INTEGER NOT NULL, channel_title TEXT NOT NULL, channel_link TEXT NOT NULL,
+            reward INTEGER NOT NULL, quantity INTEGER NOT NULL, completed INTEGER NOT NULL DEFAULT 0,
+            remaining_budget INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS channel_campaign_claims (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, campaign_id INTEGER NOT NULL,
+            worker_id INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP, verified_at TEXT,
+            UNIQUE(campaign_id, worker_id)
+        )""")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_campaign_status ON channel_campaigns(status, id)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_campaign_claims ON channel_campaign_claims(campaign_id, status)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, id)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(task_id, status)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_id)")
@@ -296,7 +311,8 @@ def main_keyboard():
         [InlineKeyboardButton(text="👤 Профиль", callback_data="profile"),
          InlineKeyboardButton(text="💎 Пополнить", callback_data="topup")],
         [InlineKeyboardButton(text="📋 Задания", callback_data="tasks"),
-         InlineKeyboardButton(text="➕ Создать задание", callback_data="create_help")],
+         InlineKeyboardButton(text="🚀 Продвижение каналов", callback_data="channel_market")],
+        [InlineKeyboardButton(text="➕ Создать задание", callback_data="create_help")],
         [InlineKeyboardButton(text="🔗 Рефералы", callback_data="ref"),
          InlineKeyboardButton(text="ℹ️ Помощь", callback_data="help")],
     ])
@@ -366,6 +382,266 @@ async def profile_handler(callback: CallbackQuery):
         f"⚠️ Предупреждения: {user['warnings']}\n"
         f"📅 В системе: {html.escape(str(user['joined_at']))}",
         main_keyboard())
+    await callback.answer()
+
+
+
+
+CHANNEL_SUB_REWARD = 1200
+CHANNEL_PACKAGES = (50, 100, 250, 500, 1000)
+channel_create_waiters = set()
+channel_pending = {}
+
+
+def channel_menu_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Создать продвижение", callback_data="channel_create")],
+        [InlineKeyboardButton(text="📊 Мои кампании", callback_data="channel_mine")],
+        [InlineKeyboardButton(text="🔎 Найти кампанию", callback_data="channel_market")],
+        [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="home")],
+    ])
+
+
+@dp.callback_query(F.data == "channel_create")
+async def channel_create_handler(callback: CallbackQuery):
+    channel_create_waiters.add(callback.from_user.id)
+    await safe_edit(callback.message,
+        "🚀 <b>НОВОЕ ПРОДВИЖЕНИЕ</b>\n\n"
+        "Отправь публичную ссылку канала: https://t.me/channel\n"
+        "Затем добавь BOOSTORA администратором. Бот проверит права автоматически.\n"
+        "Бот не публикует сообщения и не меняет настройки канала.",
+        InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="✖️ Отмена", callback_data="channel_home")
+        ]]))
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "channel_home")
+async def channel_home_handler(callback: CallbackQuery):
+    channel_create_waiters.discard(callback.from_user.id)
+    await safe_edit(callback.message, "🚀 <b>ПРОДВИЖЕНИЕ КАНАЛОВ</b>\nВыбери действие:", channel_menu_keyboard())
+    await callback.answer()
+
+
+@dp.message(F.text & ~F.text.startswith("/"))
+async def channel_link_input_handler(message: Message, bot: Bot):
+    uid = message.from_user.id if message.from_user else None
+    if uid not in channel_create_waiters:
+        return
+    channel_create_waiters.discard(uid)
+    link = (message.text or "").strip()
+    match = re.fullmatch(r"https?://(?:www\.)?t\.me/([A-Za-z0-9_]{5,})/?", link)
+    if not match:
+        await message.answer("Нужна публичная ссылка вида https://t.me/channel. Начни подключение заново.")
+        return
+    try:
+        chat = await bot.get_chat("@" + match.group(1))
+        me = await bot.get_me()
+        member = await bot.get_chat_member(chat.id, me.id)
+        if member.status != "administrator":
+            await message.answer("❌ Бот не администратор канала. Добавь его администратором и повтори подключение.")
+            return
+    except Exception:
+        await message.answer("❌ Не удалось проверить канал. Проверь публичную ссылку и права бота.")
+        return
+    channel_pending[uid] = (chat.id, chat.title or match.group(1), link)
+    await message.answer(
+        "✅ <b>КАНАЛ ПОДКЛЮЧЁН</b>\n"
+        f"Канал: <b>{html.escape(chat.title or match.group(1))}</b>\n"
+        "Права администратора подтверждены.\n\n"
+        f"Награда исполнителю: {CHANNEL_SUB_REWARD:,} BOOST за подписку.\nВыбери цель кампании:",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"{n} подписчиков", callback_data=f"channel_pack_{n}")]
+            for n in CHANNEL_PACKAGES
+        ] + [[InlineKeyboardButton(text="⬅️ Отмена", callback_data="channel_home")]]))
+
+
+@dp.callback_query(F.data.startswith("channel_pack_"))
+async def channel_pack_handler(callback: CallbackQuery, bot: Bot):
+    try:
+        quantity = int(callback.data.rsplit("_", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректный пакет.", show_alert=True)
+        return
+    pending = channel_pending.get(callback.from_user.id)
+    if not pending or quantity not in CHANNEL_PACKAGES:
+        await callback.answer("Сессия истекла. Подключи канал заново.", show_alert=True)
+        return
+    try:
+        me = await bot.get_me()
+        member = await bot.get_chat_member(pending[0], me.id)
+        if member.status != "administrator":
+            await callback.answer("Права администратора отозваны. Подключи бота снова.", show_alert=True)
+            return
+    except Exception:
+        await callback.answer("Не удалось повторно проверить права бота.", show_alert=True)
+        return
+    budget = CHANNEL_SUB_REWARD * quantity
+    fee = math.ceil(budget * COMMISSION)
+    total = budget + fee
+    user = await get_user(callback.from_user.id)
+    balance = user["balance"] if user else 0
+    await safe_edit(callback.message,
+        "🧾 <b>ПОДТВЕРЖДЕНИЕ ПРОДВИЖЕНИЯ</b>\n\n"
+        f"Канал: <b>{html.escape(pending[1])}</b>\nЦель: <b>{quantity:,} подписчиков</b>\n"
+        f"Награда за одного: {CHANNEL_SUB_REWARD:,} BOOST\nБюджет: {budget:,} BOOST\n"
+        f"Комиссия 10%: {fee:,} BOOST\n<b>Итого: {total:,} BOOST</b>\n"
+        f"Твой баланс: {balance:,} BOOST\n\n"
+        "Подписки проверяются через Telegram. Средства резервируются только после подтверждения.",
+        InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Запустить кампанию", callback_data=f"channel_confirm_{quantity}")],
+            [InlineKeyboardButton(text="⬅️ Отмена", callback_data="channel_home")]
+        ]))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("channel_confirm_"))
+async def channel_confirm_handler(callback: CallbackQuery, bot: Bot):
+    try:
+        quantity = int(callback.data.rsplit("_", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректный пакет.", show_alert=True)
+        return
+    pending = channel_pending.get(callback.from_user.id)
+    if not pending or quantity not in CHANNEL_PACKAGES:
+        await callback.answer("Сессия истекла. Подключи канал заново.", show_alert=True)
+        return
+    channel_id, title, link = pending
+    try:
+        me = await bot.get_me()
+        member = await bot.get_chat_member(channel_id, me.id)
+        if member.status != "administrator":
+            await callback.answer("Бот больше не администратор канала.", show_alert=True)
+            return
+    except Exception:
+        await callback.answer("Не удалось проверить права бота.", show_alert=True)
+        return
+    budget = CHANNEL_SUB_REWARD * quantity
+    fee = math.ceil(budget * COMMISSION)
+    total = budget + fee
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        user = await (await db.execute("SELECT balance FROM users WHERE user_id=?", (callback.from_user.id,))).fetchone()
+        if not user or user["balance"] < total:
+            await db.rollback()
+            await callback.answer("Недостаточно BOOST. Пополни баланс.", show_alert=True)
+            return
+        await db.execute("UPDATE users SET balance=balance-? WHERE user_id=?", (budget, callback.from_user.id))
+        ledger_budget = await record_ledger(db, callback.from_user.id, -budget, "channel_campaign_budget", "Резерв продвижения канала")
+        await db.execute("UPDATE users SET balance=balance-? WHERE user_id=?", (fee, callback.from_user.id))
+        ledger_fee = await record_ledger(db, callback.from_user.id, -fee, "platform_fee", "Комиссия продвижения канала 10%")
+        cur = await db.execute("""INSERT INTO channel_campaigns
+            (owner_id,channel_id,channel_title,channel_link,reward,quantity,remaining_budget)
+            VALUES(?,?,?,?,?,?,?)""", (callback.from_user.id, channel_id, title, link, CHANNEL_SUB_REWARD, quantity, budget))
+        campaign_id = cur.lastrowid
+        await db.execute("UPDATE boost_ledger SET reference=? WHERE id IN (?,?)",
+                         (f"channel_campaign:{campaign_id}", ledger_budget, ledger_fee))
+        await db.commit()
+    channel_pending.pop(callback.from_user.id, None)
+    await safe_edit(callback.message,
+        f"🎉 <b>КАМПАНИЯ #{campaign_id} ЗАПУЩЕНА</b>\n\n"
+        f"Канал: {html.escape(title)}\nЦель: {quantity} подписчиков\n"
+        f"Резерв: {budget:,} BOOST · комиссия: {fee:,} BOOST\n"
+        f"Остаток баланса: {user['balance']-total:,} BOOST\n\n"
+        "Кампания опубликована в каталоге.",
+        channel_menu_keyboard())
+    await callback.answer("Кампания создана!")
+
+
+@dp.callback_query(F.data == "channel_market")
+async def channel_market_handler(callback: CallbackQuery):
+    async with db_connect() as db:
+        rows = await (await db.execute("""
+            SELECT * FROM channel_campaigns
+            WHERE status='active' AND completed<quantity ORDER BY id DESC LIMIT 10
+        """)).fetchall()
+    if not rows:
+        await safe_edit(callback.message, "🔎 <b>КАТАЛОГ КАМПАНИЙ</b>\nПока нет доступных кампаний.", channel_menu_keyboard())
+        await callback.answer()
+        return
+    await safe_edit(callback.message, "🔎 <b>КАТАЛОГ ПРОДВИЖЕНИЯ</b>\nПодпишись на канал и проверь подписку кнопкой:", channel_menu_keyboard())
+    for row in rows:
+        await callback.message.answer(
+            f"📢 <b>{html.escape(row['channel_title'])}</b> · кампания #{row['id']}\n"
+            f"Награда: <b>{row['reward']:,} BOOST</b>\nПрогресс: {row['completed']}/{row['quantity']}",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="📢 Открыть канал", url=row["channel_link"]),
+                InlineKeyboardButton(text="✅ Проверить подписку", callback_data=f"channel_verify_{row['id']}")
+            ]]), parse_mode="HTML")
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("channel_verify_"))
+async def channel_verify_handler(callback: CallbackQuery, bot: Bot):
+    try:
+        campaign_id = int(callback.data.rsplit("_", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректная кампания.", show_alert=True)
+        return
+    uid = callback.from_user.id
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        campaign = await (await db.execute(
+            "SELECT * FROM channel_campaigns WHERE id=? AND status='active'", (campaign_id,))).fetchone()
+        if not campaign or campaign["owner_id"] == uid:
+            await db.rollback()
+            await callback.answer("Кампания недоступна.", show_alert=True)
+            return
+        existing = await (await db.execute(
+            "SELECT status FROM channel_campaign_claims WHERE campaign_id=? AND worker_id=?", (campaign_id, uid)
+        )).fetchone()
+        if existing and existing["status"] == "verified":
+            await db.rollback()
+            await callback.answer("Подписка уже засчитана.", show_alert=True)
+            return
+        try:
+            member = await bot.get_chat_member(campaign["channel_id"], uid)
+        except Exception:
+            await db.rollback()
+            await callback.answer("Telegram не смог проверить подписку. Попробуй позже.", show_alert=True)
+            return
+        if member.status not in ("member", "administrator", "creator"):
+            await db.rollback()
+            await callback.answer("Подписка не найдена. Подпишись и повтори проверку.", show_alert=True)
+            return
+        if campaign["completed"] >= campaign["quantity"] or campaign["remaining_budget"] < campaign["reward"]:
+            await db.rollback()
+            await callback.answer("Кампания уже завершена.", show_alert=True)
+            return
+        await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (campaign["reward"], uid))
+        await record_ledger(db, uid, campaign["reward"], "channel_subscription_reward",
+                            f"Награда за подписку на {campaign['channel_title']}",
+                            f"channel_campaign:{campaign_id}:user:{uid}")
+        await db.execute("""INSERT INTO channel_campaign_claims(campaign_id,worker_id,status,verified_at)
+            VALUES(?,?,'verified',CURRENT_TIMESTAMP)
+            ON CONFLICT(campaign_id,worker_id) DO UPDATE SET status='verified',verified_at=CURRENT_TIMESTAMP""",
+            (campaign_id, uid))
+        completed = campaign["completed"] + 1
+        remaining = campaign["remaining_budget"] - campaign["reward"]
+        status = "completed" if completed >= campaign["quantity"] else "active"
+        await db.execute("UPDATE channel_campaigns SET completed=?,remaining_budget=?,status=? WHERE id=?",
+                         (completed, remaining, status, campaign_id))
+        await db.commit()
+    await callback.answer(f"Подписка подтверждена! +{campaign['reward']:,} BOOST", show_alert=True)
+
+
+@dp.callback_query(F.data == "channel_mine")
+async def channel_mine_handler(callback: CallbackQuery):
+    async with db_connect() as db:
+        rows = await (await db.execute("""
+            SELECT id,channel_title,quantity,completed,remaining_budget,status
+            FROM channel_campaigns WHERE owner_id=? ORDER BY id DESC LIMIT 10
+        """, (callback.from_user.id,))).fetchall()
+    if not rows:
+        await safe_edit(callback.message, "📊 <b>МОИ КАМПАНИИ</b>\nУ тебя пока нет кампаний.", channel_menu_keyboard())
+    else:
+        lines = ["📊 <b>МОИ КАМПАНИИ</b>"]
+        for row in rows:
+            lines.append(f"\n<b>#{row['id']} · {html.escape(row['channel_title'])}</b>\n"
+                         f"Прогресс: {row['completed']}/{row['quantity']} · остаток резерва: "
+                         f"{row['remaining_budget']:,} BOOST · статус: {html.escape(row['status'])}")
+        await safe_edit(callback.message, "\n".join(lines), channel_menu_keyboard())
     await callback.answer()
 
 
