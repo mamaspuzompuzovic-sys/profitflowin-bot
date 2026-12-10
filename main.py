@@ -424,8 +424,8 @@ async def successful_payment_handler(message: Message, bot: Bot):
             try:
                 await bot.send_message(
                     ADMIN_ID,
-                    "⚠️ <b>Требуется проверка платежей BOOSTORA</b>\\n"
-                    f"Пользователь: <code>{message.from_user.id}</code>\\n"
+                    "⚠️ <b>Требуется проверка платежей BOOSTORA</b>\n"
+                    f"Пользователь: <code>{message.from_user.id}</code>\n"
                     "За последние 24 часа получено 3 некорректных обновления оплаты. "
                     "Автоматическая блокировка не применялась.",
                     parse_mode="HTML")
