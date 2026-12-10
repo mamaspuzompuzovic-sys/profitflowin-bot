@@ -432,12 +432,26 @@ async def init_db():
         )""")
         campaign_start = datetime.now(timezone.utc).replace(tzinfo=None)
         campaign_end = campaign_start + timedelta(days=10)
-        await db.execute(
+        campaign_insert = await db.execute(
             """INSERT OR IGNORE INTO growth_campaigns(id,starts_at,ends_at,reward)
                VALUES(1,?,?,10000)""",
             (campaign_start.strftime("%Y-%m-%d %H:%M:%S"),
              campaign_end.strftime("%Y-%m-%d %H:%M:%S"))
         )
+        # The first deployment grants the one-time campaign bonus to all
+        # existing, non-banned accounts. The ledger event key prevents duplicates.
+        if campaign_insert.rowcount == 1:
+            existing_users = await (await db.execute(
+                "SELECT user_id FROM users WHERE banned=0 ORDER BY user_id"
+            )).fetchall()
+            for existing in existing_users:
+                await credit_growth_reward(
+                    db, existing["user_id"],
+                    f"new_user_campaign_10d:{existing['user_id']}",
+                    "new_user_campaign", 10000,
+                    "Акция «Стартовый BOOST» — разовое начисление действующему пользователю",
+                    referred_id=existing["user_id"]
+                )
         # Grant existing users once. The marker prevents repeated grants after restarts.
         campaign_state = await (await db.execute(
             "SELECT existing_grants_done FROM growth_campaigns WHERE id=1"
