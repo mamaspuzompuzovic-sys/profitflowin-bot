@@ -1453,6 +1453,11 @@ async def main():
         raise RuntimeError(
             "BOT_TOKEN is not set. Add BOT_TOKEN in Railway Variables."
         )
+    if not ADMIN_ID:
+        print(
+            "WARNING: ADMIN_ID is not set; owner-only commands "
+            "(/admin, /finance, /backup, /makepromo) are disabled."
+        )
 
     await init_db()
 
