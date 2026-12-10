@@ -245,3 +245,38 @@ def test_payment_charge_id_is_unique(database):
             return count
 
     assert run(scenario()) == 1
+
+def test_rejected_claim_releases_slot_and_cannot_be_approved(database):
+    async def scenario():
+        async with main.db_connect() as db:
+            await db.execute("""
+                INSERT INTO tasks (owner_id, kind, link, reward, quantity, remaining_budget)
+                VALUES (99, 'reaction', 'https://t.me/example', 750, 1, 750)
+            """)
+            await db.execute("""
+                INSERT INTO claims (task_id, worker_id, status, proof)
+                VALUES (1, 1, 'submitted', 'proof')
+            """)
+            await db.commit()
+
+            await db.execute("BEGIN IMMEDIATE")
+            rejected = await db.execute("""
+                UPDATE claims SET status='rejected'
+                WHERE task_id=1 AND worker_id=1 AND status='submitted'
+            """)
+            await db.commit()
+
+            active = (await (await db.execute("""
+                SELECT COUNT(*) FROM claims
+                WHERE task_id=1 AND status IN ('claimed', 'submitted')
+            """)).fetchone())[0]
+
+            await db.execute("BEGIN IMMEDIATE")
+            approval = await db.execute("""
+                UPDATE claims SET status='approved'
+                WHERE task_id=1 AND worker_id=1 AND status='submitted'
+            """)
+            await db.rollback()
+            return rejected.rowcount, active, approval.rowcount
+
+    assert run(scenario()) == (1, 0, 0)
