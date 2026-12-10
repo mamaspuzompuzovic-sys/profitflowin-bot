@@ -5,6 +5,9 @@ import logging
 import math
 import os
 import re
+import secrets
+import struct
+import zlib
 import shutil
 import sys
 import sqlite3
@@ -22,7 +25,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
-    LabeledPrice, PreCheckoutQuery, FSInputFile,
+    LabeledPrice, PreCheckoutQuery, FSInputFile, BufferedInputFile,
     ReplyKeyboardMarkup, KeyboardButton, MessageReactionUpdated,
 )
 
@@ -63,6 +66,10 @@ PARTNER_COMMISSION_RATE = 0.05
 PARTNER_PERIOD_DAYS = 30
 TERMS_VERSION = "2026-12-10-v2"
 PRIVACY_VERSION = "2026-12-10-v2"
+NEWS_CHANNEL_ID = os.getenv("NEWS_CHANNEL_ID", "@BOOSTORANEWS").strip()
+NEWS_TIMEZONE = timezone(timedelta(hours=4))
+NEWS_INTERVAL_HOURS = 3
+NEWS_ANCHOR_HOUR = 10
 
 TERMS_TEXT = """📜 <b>ПРАВИЛА BOOSTORA</b>
 
@@ -143,6 +150,7 @@ dp = Dispatcher()
 # Temporary, per-admin wizard state for manual BOOST credits.
 admin_give_states = {}
 help_message_states = {}
+promo_waiters = set()
 
 
 class SecurityMiddleware(BaseMiddleware):
@@ -413,6 +421,14 @@ async def init_db():
         await db.execute("""CREATE TABLE IF NOT EXISTS promo_uses (
             code TEXT NOT NULL, user_id INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY(code,user_id))""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS news_publications (
+            slot_key TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'sending',
+            promo_code TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP, published_at TEXT, last_error TEXT
+        )""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS news_daily_promos (
+            promo_date TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, announced_slot TEXT
+        )""")
         await db.execute("""CREATE TABLE IF NOT EXISTS user_achievements (
             user_id INTEGER NOT NULL, achievement TEXT NOT NULL,
             awarded_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(user_id,achievement))""")
@@ -880,6 +896,7 @@ def main_keyboard():
          InlineKeyboardButton(text="🚀 Продвижение каналов", callback_data="channel_market")],
         [InlineKeyboardButton(text="➕ Создать задание", callback_data="create_help")],
         [InlineKeyboardButton(text="📊 Мои задания", callback_data="task_owner_list")],
+        [InlineKeyboardButton(text="🎟 Промокоды", callback_data="promo_menu")],
         [InlineKeyboardButton(text="🔗 Рефералы", callback_data="ref"),
          InlineKeyboardButton(text="ℹ️ Помощь", callback_data="help")],
         [InlineKeyboardButton(text="📜 Правила", callback_data="terms_show"),
@@ -895,7 +912,7 @@ def main_reply_keyboard():
             [KeyboardButton(text="👤 Профиль"), KeyboardButton(text="💎 Пополнить")],
             [KeyboardButton(text="👑 Купить VIP")],
             [KeyboardButton(text="🎁 Ежедневный бонус"), KeyboardButton(text="🏆 Рейтинг")],
-            [KeyboardButton(text="🎟 Промокод"), KeyboardButton(text="📈 Статистика")],
+            [KeyboardButton(text="🎟 Промокоды"), KeyboardButton(text="📈 Статистика")],
             [KeyboardButton(text="🏅 Достижения")],
             [KeyboardButton(text="🔗 Рефералы"), KeyboardButton(text="🆘 Помощь")],
             [KeyboardButton(text="📜 Правила"), KeyboardButton(text="🔒 Конфиденциальность")],
@@ -1228,35 +1245,97 @@ async def stats_command(message: Message):
         f"💸 Расходы BOOST: <b>{spent['n']:,}</b>",parse_mode="HTML",reply_markup=main_reply_keyboard())
 
 
-@dp.message(Command("promo"))
-async def promo_command(message: Message):
-    p=(message.text or "").split(maxsplit=1)
-    if len(p)!=2:
-        await message.answer("🎟 Формат: /promo КОД")
-        return
-    code=p[1].strip().upper()
-    if not re.fullmatch(r"[A-Z0-9_-]{3,32}",code):
-        await message.answer("Некорректный формат промокода.")
-        return
-    uid=message.from_user.id
+
+async def redeem_promo_code(user_id, raw_code):
+    code = (raw_code or "").strip().upper()
+    if not re.fullmatch(r"[A-Z0-9_-]{3,32}", code):
+        return "invalid", 0
     async with db_connect() as db:
         await db.execute("BEGIN IMMEDIATE")
-        promo=await (await db.execute("SELECT amount,max_uses,used_count,active FROM promo_codes WHERE code=?",(code,))).fetchone()
-        if not promo or not promo["active"] or promo["used_count"]>=promo["max_uses"]:
+        user = await (await db.execute(
+            "SELECT 1 FROM users WHERE user_id=?", (user_id,)
+        )).fetchone()
+        if not user:
             await db.rollback()
-            await message.answer("Промокод не найден или лимит исчерпан.")
-            return
-        try:
-            await db.execute("INSERT INTO promo_uses(code,user_id) VALUES(?,?)",(code,uid))
-        except aiosqlite.IntegrityError:
+            return "missing", 0
+        promo = await (await db.execute(
+            "SELECT amount,max_uses,used_count,active FROM promo_codes WHERE code=?",
+            (code,)
+        )).fetchone()
+        if not promo or not promo["active"]:
             await db.rollback()
-            await message.answer("Ты уже активировал этот промокод.")
-            return
-        await db.execute("UPDATE promo_codes SET used_count=used_count+1 WHERE code=?",(code,))
-        await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?",(promo["amount"],uid))
-        await record_ledger(db,uid,promo["amount"],"promo_code",f"Активация промокода {code}",code)
+            return "invalid", 0
+        already = await (await db.execute(
+            "SELECT 1 FROM promo_uses WHERE code=? AND user_id=?", (code,user_id)
+        )).fetchone()
+        if already:
+            await db.rollback()
+            return "already", 0
+        if promo["used_count"] >= promo["max_uses"]:
+            await db.rollback()
+            return "exhausted", 0
+        cur = await db.execute(
+            "UPDATE promo_codes SET used_count=used_count+1 "
+            "WHERE code=? AND active=1 AND used_count<max_uses", (code,)
+        )
+        if cur.rowcount != 1:
+            await db.rollback()
+            return "exhausted", 0
+        await db.execute(
+            "INSERT INTO promo_uses(code,user_id) VALUES(?,?)", (code,user_id)
+        )
+        await db.execute(
+            "UPDATE users SET balance=balance+? WHERE user_id=?",
+            (promo["amount"],user_id)
+        )
+        await record_ledger(
+            db,user_id,promo["amount"],"promo_code",
+            f"Активация промокода {code}",code
+        )
         await db.commit()
-    await message.answer(f"🎉 Начислено <b>+{promo['amount']:,} BOOST</b>.",parse_mode="HTML")
+    return "success", promo["amount"]
+
+
+async def show_promo_result(message, status, amount=0):
+    if status == "success":
+        await message.answer(
+            f"🎉 <b>Промокод активирован!</b>\\nНа баланс начислено <b>+{amount:,} BOOST</b>.",
+            parse_mode="HTML", reply_markup=main_reply_keyboard()
+        )
+    elif status == "already":
+        await message.answer("ℹ️ Ты уже активировал этот промокод.")
+    elif status == "exhausted":
+        await message.answer("⏳ Этот промокод уже забрал другой участник. Следи за новыми кодами в BOOSTORA News.")
+    elif status == "missing":
+        await message.answer("Сначала запусти бота командой /start.")
+    else:
+        await message.answer("❌ Промокод не найден или введён неверно. Проверь код и попробуй ещё раз.")
+
+
+@dp.callback_query(F.data == "promo_menu")
+async def promo_menu_handler(callback: CallbackQuery):
+    promo_waiters.add(callback.from_user.id)
+    await safe_edit(
+        callback.message,
+        "🎟 <b>ПРОМОКОДЫ BOOSTORA</b>\\n\\n"
+        "Введи код из канала <a href=\\"https://t.me/BOOSTORANEWS\\">BOOSTORA News</a>.\\n"
+        "🎁 Некоторые коды дают бонус только первому активировавшему — не откладывай!",
+        main_keyboard()
+    )
+    await callback.answer("Жду промокод сообщением")
+
+
+@dp.message(Command("promo"))
+async def promo_command(message: Message):
+    p = (message.text or "").split(maxsplit=1)
+    if len(p) != 2:
+        promo_waiters.add(message.from_user.id)
+        await message.answer("🎟 Отправь промокод следующим сообщением или используй формат /promo КОД.")
+        return
+    status, amount = await redeem_promo_code(message.from_user.id, p[1])
+    await show_promo_result(message, status, amount)
+    if status in ("success", "already", "exhausted"):
+        promo_waiters.discard(message.from_user.id)
 
 
 @dp.message(Command("makepromo"))
@@ -2116,7 +2195,7 @@ async def task_wizard_kind(callback: CallbackQuery):
 @dp.message(F.text.in_({
     "📋 Задания", "🚀 Продвижение", "➕ Создать задание", "📊 Мои задания",
     "👤 Профиль", "💎 Пополнить", "👑 Купить VIP", "🎁 Ежедневный бонус", "🏆 Рейтинг",
-    "🎟 Промокод", "📈 Статистика", "🏅 Достижения", "🔗 Рефералы", "🆘 Помощь",
+    "🎟 Промокоды", "📈 Статистика", "🏅 Достижения", "🔗 Рефералы", "🆘 Помощь",
     "📜 Правила", "🔒 Конфиденциальность", "🏠 Главное меню",
     "📨 Обращения", "🛠 Админ-панель", "💰 Финансы", "💳 Платежи",
     "🎁 Начислить BOOST", "✖️ Отменить ответ"
@@ -2156,8 +2235,13 @@ async def reply_menu_router(message: Message, bot: Bot):
                              f"Сегодня бонус уже получен. Серия: {streak} дн." if status=="claimed" else "Сначала нажми /start.")
     elif label == "🏆 Рейтинг":
         await message.answer(await leaderboard_text(),parse_mode="HTML")
-    elif label == "🎟 Промокод":
-        await message.answer("🎟 Для активации отправь команду: /promo КОД")
+    elif label == "🎟 Промокоды":
+        promo_waiters.add(uid)
+        await message.answer(
+            "🎟 <b>ПРОМОКОДЫ BOOSTORA</b>\n\n"
+            "Введи код, который опубликован в канале BOOSTORA News. "
+            "У некоторых промокодов ограниченное число активаций — бонус получает тот, кто успеет первым.",
+            parse_mode="HTML", reply_markup=main_reply_keyboard())
     elif label == "📈 Статистика":
         await stats_command(message)
     elif label == "🏅 Достижения":
@@ -2274,6 +2358,13 @@ async def task_wizard_text_input(message: Message, bot: Bot):
             "SELECT id FROM support_threads WHERE user_id=? AND status='open' ORDER BY id DESC LIMIT 1",
             (uid,)
         )).fetchone()
+    if uid in promo_waiters:
+        raw_code = (message.text or "").strip()
+        status, amount = await redeem_promo_code(uid, raw_code)
+        await show_promo_result(message, status, amount)
+        if status in ("success", "already", "exhausted"):
+            promo_waiters.discard(uid)
+        return
     if uid in help_message_states or support_session or active_thread:
         body = (message.text or "").strip()
         if not body:
@@ -4526,6 +4617,246 @@ async def broadcast_handler(message: Message, bot: Bot):
     await message.answer(f"Рассылка завершена. Отправлено: {sent}, ошибок: {failed}.")
 
 
+
+NEWS_POSTS = [
+    ("Задания на каждый формат",
+     "В BOOSTORA собраны разные типы заданий: подписки, просмотры, реакции, группы, боты и Boost. Выбирай подходящий формат и внимательно смотри условия перед выполнением. За подтверждённые действия начисляется внутренняя валюта BOOST."),
+    ("Продвижение своего канала",
+     "Хочешь привлечь новых подписчиков? В BOOSTORA можно создать кампанию для публичного Telegram-канала. Для автоматической проверки подписки добавь бота администратором канала и проверь его права перед запуском."),
+    ("Не забывай про ежедневный бонус",
+     "Заглядывай в BOOSTORA каждый день и забирай ежедневную награду. Серия посещений помогает увеличить размер бонуса. Проверить начисление и текущую серию можно прямо в меню бота."),
+    ("Приглашай друзей",
+     "У BOOSTORA есть реферальная программа: делись личной ссылкой и приглашай знакомых. За подтверждённую активность приглашённых предусмотрены дополнительные награды. Статистику и прогресс можно посмотреть в разделе «Рефералы»."),
+    ("Управляй своими заданиями",
+     "Создатель задания может следить за его выполнением в разделе «Мои задания». Доступные задания можно поставить на паузу, возобновить или отменить. При отмене возвращается неиспользованный резерв BOOST."),
+    ("Следи за своим прогрессом",
+     "В BOOSTORA есть уровни, опыт и достижения за активность. Выполняй задания и открывай новые отметки в профиле. Текущий прогресс всегда доступен в разделе статистики."),
+    ("Поддержка прямо в боте",
+     "Если возник вопрос, открой раздел «Помощь» и отправь сообщение. Ответ поддержки придёт прямо в этот чат с BOOSTORA — писать сотруднику в личные сообщения не нужно. История обращения останется в переписке с ботом."),
+    ("Знакомься с BOOSTORA VIP",
+     "В BOOSTORA доступна дополнительная подписка VIP с бонусами к ежедневным наградам и опыту. Посмотреть тарифы и условия можно в разделе «BOOSTORA VIP». Решение о покупке всегда остаётся за тобой.")
+]
+
+
+def make_news_image(seed):
+    """Create a small abstract BOOSTORA artwork using only the Python standard library."""
+    width, height = 900, 506
+    palettes = (
+        ((12, 24, 58), (35, 115, 190), (91, 225, 214)),
+        ((28, 16, 62), (118, 63, 180), (245, 139, 190)),
+        ((9, 42, 52), (20, 145, 130), (153, 230, 163)),
+        ((49, 25, 16), (198, 102, 47), (255, 207, 113)),
+        ((15, 29, 66), (67, 94, 190), (158, 188, 255)),
+        ((38, 17, 44), (175, 68, 115), (255, 171, 120)),
+        ((12, 40, 54), (32, 113, 153), (137, 220, 244)),
+        ((30, 30, 45), (105, 107, 145), (220, 218, 255)),
+    )
+    base, middle, glow = palettes[seed % len(palettes)]
+    centers = (
+        (width * (0.25 + (seed % 4) * 0.12), height * 0.38, width * 0.43),
+        (width * (0.78 - (seed % 3) * 0.10), height * 0.72, width * 0.38),
+    )
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)
+        fy = y / max(1, height - 1)
+        for x in range(width):
+            fx = x / max(1, width - 1)
+            t = max(0.0, min(1.0, fx * 0.58 + fy * 0.42))
+            rgb = [int(base[i] * (1 - t) + middle[i] * t) for i in range(3)]
+            for cx, cy, radius in centers:
+                dx, dy = x - cx, y - cy
+                strength = max(0.0, 1.0 - (dx * dx + dy * dy) ** 0.5 / radius)
+                strength = strength * strength * 0.42
+                for channel in range(3):
+                    rgb[channel] = int(rgb[channel] * (1 - strength) + glow[channel] * strength)
+            # Fine diagonal light bands give each post a distinct, polished texture.
+            band = ((x + y * (1 + seed % 3) + seed * 37) % 173) < 3
+            if band:
+                rgb = [min(255, int(c * 1.12 + 8)) for c in rgb]
+            raw.extend(max(0, min(255, c)) for c in rgb)
+
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data +
+                struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff))
+
+    png = (b"\x89PNG\r\n\x1a\n" +
+           chunk(b"IHDR", struct.pack(">2I5B", width, height, 8, 2, 0, 0, 0)) +
+           chunk(b"IDAT", zlib.compress(bytes(raw), 6)) +
+           chunk(b"IEND", b""))
+    return BufferedInputFile(png, filename=f"boostora-news-{seed}.png")
+
+
+def news_slot_for(now):
+    anchor = now.replace(hour=NEWS_ANCHOR_HOUR, minute=0, second=0, microsecond=0)
+    if now < anchor:
+        anchor -= timedelta(days=1)
+    elapsed_slots = int((now - anchor).total_seconds() // (NEWS_INTERVAL_HOURS * 3600))
+    return anchor + timedelta(hours=elapsed_slots * NEWS_INTERVAL_HOURS)
+
+
+async def reserve_news_publication(slot):
+    slot_key = slot.strftime("%Y-%m-%dT%H:%M%z")
+    promo_date = slot.date().isoformat()
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        existing = await (await db.execute(
+            "SELECT status,updated_at FROM news_publications WHERE slot_key=?", (slot_key,)
+        )).fetchone()
+        if existing and existing["status"] == "published":
+            await db.rollback()
+            return None
+        if existing and existing["status"] in ("sending", "failed"):
+            recent = await (await db.execute(
+                "SELECT (julianday('now')-julianday(?))*86400 < 300 AS recent",
+                (existing["updated_at"],)
+            )).fetchone()
+            if recent and recent["recent"]:
+                await db.rollback()
+                return None
+
+        daily = await (await db.execute(
+            "SELECT code,announced_slot FROM news_daily_promos WHERE promo_date=?",
+            (promo_date,)
+        )).fetchone()
+        if not daily:
+            code = f"BOOST{slot.strftime('%y%m%d')}{secrets.token_hex(3).upper()}"
+            await db.execute(
+                "INSERT INTO promo_codes(code,amount,max_uses) VALUES(?,5000,1)", (code,)
+            )
+            await db.execute(
+                "INSERT INTO news_daily_promos(promo_date,code,announced_slot) VALUES(?,?,NULL)",
+                (promo_date,code)
+            )
+            daily = {"code": code, "announced_slot": None}
+
+        announce_code = None
+        announced_slot = daily["announced_slot"]
+        if announced_slot == slot_key:
+            announce_code = daily["code"]
+        elif announced_slot is None:
+            announce_code = daily["code"]
+            await db.execute(
+                "UPDATE news_daily_promos SET announced_slot=? WHERE promo_date=?",
+                (slot_key,promo_date)
+            )
+        else:
+            old_post = await (await db.execute(
+                "SELECT status FROM news_publications WHERE slot_key=?", (announced_slot,)
+            )).fetchone()
+            if not old_post or old_post["status"] != "published":
+                announce_code = daily["code"]
+                await db.execute(
+                    "UPDATE news_daily_promos SET announced_slot=? WHERE promo_date=?",
+                    (slot_key,promo_date)
+                )
+
+        await db.execute(
+            """INSERT INTO news_publications(slot_key,status,promo_code)
+               VALUES(?,'sending',?)
+               ON CONFLICT(slot_key) DO UPDATE SET status='sending',
+                 promo_code=excluded.promo_code,updated_at=CURRENT_TIMESTAMP,last_error=NULL""",
+            (slot_key,announce_code)
+        )
+        await db.commit()
+    return announce_code
+
+
+async def mark_news_published(slot):
+    slot_key = slot.strftime("%Y-%m-%dT%H:%M%z")
+    async with db_connect() as db:
+        await db.execute(
+            "UPDATE news_publications SET status='published',published_at=CURRENT_TIMESTAMP,"
+            "updated_at=CURRENT_TIMESTAMP,last_error=NULL WHERE slot_key=?", (slot_key,)
+        )
+        await db.commit()
+
+
+async def mark_news_failed(slot, error):
+    slot_key = slot.strftime("%Y-%m-%dT%H:%M%z")
+    async with db_connect() as db:
+        await db.execute(
+            "UPDATE news_publications SET status='failed',updated_at=CURRENT_TIMESTAMP,"
+            "last_error=? WHERE slot_key=?", (str(error)[:500],slot_key)
+        )
+        await db.commit()
+
+
+def news_caption(slot, promo_code=None):
+    slot_index = int(((slot.hour - NEWS_ANCHOR_HOUR) % 24) / NEWS_INTERVAL_HOURS)
+    post_index = (slot.toordinal() * 8 + slot_index) % len(NEWS_POSTS)
+    title, body = NEWS_POSTS[post_index]
+    lines = [f"✨ <b>{title}</b>", "", body]
+    if promo_code:
+        lines.extend([
+            "",
+            "🎁 <b>ПРОМОКОД ДНЯ</b>",
+            f"<code>{promo_code}</code> — <b>5 000 BOOST</b> первому активировавшему!",
+            "Открой в боте раздел «Промокоды» и введи код."
+        ])
+    lines.extend(["", '<a href="https://t.me/ProfitFlowinBot">Открыть BOOSTORA</a>'])
+    return "\n".join(lines)
+
+
+async def news_publisher_loop(bot: Bot):
+    channel_ready = False
+    last_permission_check = 0.0
+    me = await bot.get_me()
+    while True:
+        try:
+            now = datetime.now(NEWS_TIMEZONE)
+            monotonic_now = time.monotonic()
+            if not channel_ready and monotonic_now - last_permission_check >= 300:
+                last_permission_check = monotonic_now
+                try:
+                    member = await bot.get_chat_member(NEWS_CHANNEL_ID, me.id)
+                    channel_ready = member.status in ("administrator", "creator")
+                    if getattr(member, "can_post_messages", True) is False:
+                        channel_ready = False
+                    if not channel_ready:
+                        log.warning("BOOSTORA News publisher is waiting for channel admin/post permission")
+                except Exception:
+                    channel_ready = False
+                    log.exception("Cannot verify BOOSTORA News channel permissions")
+            if channel_ready:
+                slot = news_slot_for(now)
+                promo_code = await reserve_news_publication(slot)
+                if promo_code is not None or await news_slot_is_pending(slot):
+                    caption = news_caption(slot, promo_code)
+                    seed = slot.toordinal() * 24 + slot.hour
+                    photo = make_news_image(seed)
+                    try:
+                        await bot.send_photo(
+                            chat_id=NEWS_CHANNEL_ID, photo=photo, caption=caption,
+                            parse_mode="HTML"
+                        )
+                    except Exception as photo_error:
+                        log.warning("BOOSTORA News photo failed; trying text post: %s", photo_error)
+                        await bot.send_message(
+                            chat_id=NEWS_CHANNEL_ID, text=caption, parse_mode="HTML"
+                        )
+                    await mark_news_published(slot)
+                    log.info("BOOSTORA News post published for slot %s", slot.isoformat())
+        except Exception as exc:
+            log.exception("BOOSTORA News publisher loop failed")
+            try:
+                slot = news_slot_for(datetime.now(NEWS_TIMEZONE))
+                await mark_news_failed(slot, exc)
+            except Exception:
+                log.exception("Could not mark BOOSTORA News slot as failed")
+        await asyncio.sleep(60)
+
+
+async def news_slot_is_pending(slot):
+    slot_key = slot.strftime("%Y-%m-%dT%H:%M%z")
+    async with db_connect() as db:
+        row = await (await db.execute(
+            "SELECT status FROM news_publications WHERE slot_key=?", (slot_key,)
+        )).fetchone()
+    return bool(row and row["status"] == "sending")
+
+
+
 async def vip_reminder_loop(bot: Bot):
     while True:
         try:
@@ -4614,14 +4945,16 @@ async def main():
     bot = Bot(token=BOT_TOKEN)
     reminder_task = asyncio.create_task(vip_reminder_loop(bot))
     referral_task = asyncio.create_task(referral_weekly_reward_loop(bot))
+    news_task = asyncio.create_task(news_publisher_loop(bot))
     try:
         await bot.delete_webhook(drop_pending_updates=False)
-        log.info("BOOSTORA 2.1 with VIP subscriptions starting; admin configured=%s", bool(ADMIN_ID))
+        log.info("BOOSTORA with scheduled News publisher starting; admin configured=%s", bool(ADMIN_ID))
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         reminder_task.cancel()
         referral_task.cancel()
-        for task in (reminder_task, referral_task):
+        news_task.cancel()
+        for task in (reminder_task, referral_task, news_task):
             try:
                 await task
             except asyncio.CancelledError:
