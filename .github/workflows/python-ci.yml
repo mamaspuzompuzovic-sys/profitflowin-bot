@@ -20,8 +20,11 @@ jobs:
       - name: Validate aiogram Bot API methods
         run: |
           python - <<'PY'
-          from aiogram import Bot
+          from aiogram import Bot, Dispatcher
+          from aiogram.types import MessageReactionUpdated
           assert hasattr(Bot, "get_user_chat_boosts")
           assert hasattr(Bot, "copy_message")
-          print("Telegram task API methods available")
+          assert hasattr(Dispatcher, "message_reaction")
+          assert MessageReactionUpdated
+          print("Telegram task API methods and reaction updates available")
           PY
