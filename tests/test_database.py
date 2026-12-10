@@ -509,3 +509,60 @@ def test_database_backup_is_restorable_and_contains_committed_wal_data(database,
     assert user == ("snapshot", 98765)
     assert ledger == (98765, "test_snapshot", "backup-test")
     assert "withdrawal_requests" in tables
+
+
+def test_legacy_pending_withdrawals_are_refunded_once_on_migration(tmp_path, monkeypatch):
+    path = tmp_path / "legacy-withdrawals.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.execute("""
+            CREATE TABLE users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                first_name TEXT,
+                balance INTEGER NOT NULL DEFAULT 0,
+                referrer INTEGER,
+                warnings INTEGER NOT NULL DEFAULT 0,
+                banned INTEGER NOT NULL DEFAULT 0,
+                joined_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        db.execute(
+            "INSERT INTO users (user_id, balance) VALUES (42, 3000)"
+        )
+        db.execute("""
+            CREATE TABLE withdrawal_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                amount INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                provider_reference TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        db.execute("""
+            INSERT INTO withdrawal_requests (user_id, amount, status)
+            VALUES (42, 1200, 'pending')
+        """)
+        db.commit()
+
+    monkeypatch.setattr(main, "DB_PATH", str(path))
+    run(main.init_db())
+    run(main.init_db())
+
+    with sqlite3.connect(path) as db:
+        balance = db.execute(
+            "SELECT balance FROM users WHERE user_id=42"
+        ).fetchone()[0]
+        status = db.execute(
+            "SELECT status FROM withdrawal_requests WHERE id=1"
+        ).fetchone()[0]
+        releases = db.execute("""
+            SELECT COUNT(*) FROM ledger
+            WHERE user_id=42 AND reason='withdrawal_release_legacy'
+              AND reference='legacy_withdrawal:1'
+        """).fetchone()[0]
+
+    assert balance == 4200
+    assert status == "cancelled"
+    assert releases == 1
