@@ -656,7 +656,7 @@ async def admin_handler(message: Message):
         f"Получено Stars: {payments['n']} ⭐\n"
         f"Суммарные балансы: {balances['n']:,} BOOST\n\n"
         "Команды:\n/give USER_ID BOOST\n/ban USER_ID\n/unban USER_ID\n"
-        "/user USER_ID\n/broadcast ТЕКСТ", parse_mode="HTML")
+        "/user USER_ID\n/broadcast ТЕКСТ\n/backup — скачать резервную копию", parse_mode="HTML")
 
 
 @dp.message(Command("user"))
