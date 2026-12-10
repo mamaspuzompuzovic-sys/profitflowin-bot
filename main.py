@@ -165,8 +165,8 @@ async def register_user(user_id, username=None, first_name=None, referrer=None):
         await db.execute("""
             INSERT OR IGNORE INTO users
             (user_id, username, first_name, referrer)
-            VALUES (?, ?, ?, ?)
-        """, (user_id, username, first_name, referrer))
+            VALUES (?, ?, ?, NULL)
+        """, (user_id, username, first_name))
         if referrer and referrer != user_id:
             cursor = await db.execute(
                 "SELECT user_id FROM users WHERE user_id=? AND banned=0",
