@@ -13,6 +13,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
+from urllib.parse import quote
 
 import aiosqlite
 from aiogram import Bot, Dispatcher, F
@@ -3562,6 +3563,7 @@ async def cancel_task_handler(message: Message):
 
 def referral_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📨 Поделиться ссылкой", callback_data="ref_share")],
         [InlineKeyboardButton(text="📣 Готовый рекламный текст", callback_data="ref_promo")],
         [InlineKeyboardButton(text="🏆 Рейтинг недели", callback_data="ref_top")],
         [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="home")],
@@ -3697,23 +3699,61 @@ async def referral_top_handler(callback: CallbackQuery):
     await callback.answer()
 
 
+@dp.callback_query(F.data == "ref_share")
+async def referral_share_handler(callback: CallbackQuery, bot: Bot):
+    me = await bot.get_me()
+    link = f"https://t.me/{me.username}?start=ref_{callback.from_user.id}"
+    share_text = (
+        "🚀 Попробуй BOOSTORA!\\n"
+        "Выполняй задания, получай внутреннюю валюту BOOST и используй её "
+        "для продвижения своего Telegram-канала или бота.\\n"
+        "Новичкам доступен стартовый бонус. Присоединяйся!"
+    )
+    share_url = (
+        "https://t.me/share/url?url=" + quote(link, safe="")
+        + "&text=" + quote(share_text, safe="")
+    )
+    await callback.message.answer(
+        "📨 <b>Поделись BOOSTORA</b>\\n\\n"
+        "Нажми кнопку ниже, выбери чат или канал и отправь приглашение. "
+        "Ссылка персональная — приглашённые друзья будут учитываться в твоей статистике.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📨 Выбрать чат для отправки", url=share_url)],
+            [InlineKeyboardButton(text="🔗 Открыть BOOSTORA", url=link)],
+        ]),
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+
 @dp.callback_query(F.data == "ref_promo")
 async def referral_promo_handler(callback: CallbackQuery, bot: Bot):
     me = await bot.get_me()
     link = f"https://t.me/{me.username}?start=ref_{callback.from_user.id}"
     promo = (
-        "🚀 Присоединяйся к BOOSTORA!\n\n"
-        "Выполняй задания и получай BOOST, продвигай свой канал, участвуй в рейтингах "
-        "и открывай достижения. Новичкам — стартовый бонус!\n\n"
-        f"Заходи по моей ссылке: {link}"
+        "🚀 Присоединяйся к BOOSTORA!\\n\\n"
+        "Выполняй задания, получай внутреннюю валюту BOOST и используй её "
+        "для продвижения своего Telegram-канала или бота. "
+        "Участвуй в рейтингах и открывай достижения.\\n\\n"
+        "Новичкам доступен стартовый бонус.\\n\\n"
+        f"Персональная ссылка: {link}"
+    )
+    share_url = (
+        "https://t.me/share/url?url=" + quote(link, safe="")
+        + "&text=" + quote(promo, safe="")
     )
     await callback.message.answer(
-        "📣 <b>ГОТОВЫЙ ТЕКСТ ДЛЯ ПРИГЛАШЕНИЯ</b>\n\n"
-        f"<code>{html.escape(promo)}</code>\n\n"
-        "Скопируй текст и размести его там, где это уместно. Не рассылай спам.",
+        "📣 <b>ГОТОВЫЙ ТЕКСТ ДЛЯ ПРИГЛАШЕНИЯ</b>\\n\\n"
+        f"<code>{html.escape(promo)}</code>\\n\\n"
+        "Можешь скопировать текст или сразу выбрать чат для отправки. "
+        "Не рассылай нежелательные сообщения.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📨 Поделиться готовым текстом", url=share_url)],
+            [InlineKeyboardButton(text="🔗 Открыть BOOSTORA", url=link)],
+        ]),
         parse_mode="HTML"
     )
-    await callback.answer("Текст готов!")
+    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("support_reply_"))
