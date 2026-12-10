@@ -583,7 +583,7 @@ async def help_handler(callback: CallbackQuery):
     await callback.answer()
 
 
-@dp.message(Command("id"))
+@dp.message(Command("id", "myid"))
 async def id_handler(message: Message):
     await message.answer(f"Твой Telegram ID: <code>{message.from_user.id}</code>", parse_mode="HTML")
 
