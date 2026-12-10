@@ -6,6 +6,7 @@ import re
 from html import escape
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 import aiosqlite
 from aiogram import Bot, Dispatcher, F
@@ -243,6 +244,21 @@ def main_keyboard():
 async def is_banned(user_id):
     user = await get_user(user_id)
     return not user or bool(user["banned"])
+
+
+def is_valid_task_link(link):
+    try:
+        parsed = urlsplit(link)
+        return (
+            parsed.scheme == "https"
+            and parsed.hostname in {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}
+            and bool(parsed.path.strip("/"))
+            and parsed.username is None
+            and parsed.password is None
+            and parsed.port is None
+        )
+    except ValueError:
+        return False
 
 
 # =========================================================
@@ -554,8 +570,8 @@ async def create_task_handler(message: Message):
         await message.answer("Тип: reaction или subscription.")
         return
 
-    if not link.startswith(("https://", "http://")):
-        await message.answer("Укажи корректную ссылку, начинающуюся с https://")
+    if not is_valid_task_link(link):
+        await message.answer("Используй безопасную HTTPS-ссылку на t.me или telegram.me.")
         return
 
     if not re.match(r"^\d+$", reward_text) or not re.match(r"^\d+$", quantity_text):
