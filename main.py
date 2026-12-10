@@ -226,9 +226,9 @@ async def topup_handler(callback: CallbackQuery):
     rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="home")])
     kb = InlineKeyboardMarkup(inline_keyboard=rows)
     await safe_edit(callback.message,
-        "💎 <b>ПОПОЛНЕНИЕ BOOST</b>\\n\\n"
-        "Выбери сумму от 25 до 5 000 Telegram Stars.\\n"
-        "Курс: 1 ⭐ = 1 800 BOOST.\\n\\n"
+        "💎 <b>ПОПОЛНЕНИЕ BOOST</b>\n\n"
+        "Выбери сумму от 25 до 5 000 Telegram Stars.\n"
+        "Курс: 1 ⭐ = 1 800 BOOST.\n\n"
         "Оплата поступает владельцу бота, BOOST зачисляется на твой внутренний баланс. "
         "Вывод реальных денег пользователями не предусмотрен.", kb)
     await callback.answer()
@@ -670,9 +670,9 @@ async def admin_handler(message: Message):
         f"Пользователей: {users['n']}\nЗаданий: {tasks['n']}\n"
         f"Получено Stars: {payments['n']} ⭐\n"
         f"Суммарные балансы: {balances['n']:,} BOOST\n\n"
-        "Команды:\\n/finance — финансовая сводка\\n/payments — последние платежи\\n"
-        "/give USER_ID BOOST\\n/ban USER_ID\\n/unban USER_ID\\n"
-        "/user USER_ID\\n/broadcast ТЕКСТ\\n/backup — скачать резервную копию", parse_mode="HTML")
+        "Команды:\n/finance — финансовая сводка\n/payments — последние платежи\n"
+        "/give USER_ID BOOST\n/ban USER_ID\n/unban USER_ID\n"
+        "/user USER_ID\n/broadcast ТЕКСТ\n/backup — скачать резервную копию", parse_mode="HTML")
 
 
 @dp.message(Command("finance"))
@@ -690,13 +690,13 @@ async def admin_finance_handler(message: Message):
         """)).fetchone()
         users = await (await db.execute("SELECT COUNT(*) AS n FROM users")).fetchone()
     await message.answer(
-        "📊 <b>ФИНАНСЫ BOOSTORA</b>\\n\\n"
-        f"Всего платежей: <b>{row['payments_count']}</b>\\n"
-        f"Получено Stars: <b>{row['stars_total']:,} ⭐</b>\\n"
-        f"Платежей сегодня: <b>{row['payments_today']}</b>\\n"
-        f"Stars сегодня: <b>{row['stars_today']:,} ⭐</b>\\n"
-        f"Начислено покупателям: <b>{row['boost_total']:,} BOOST</b>\\n"
-        f"Пользователей: <b>{users['n']}</b>\\n\\n"
+        "📊 <b>ФИНАНСЫ BOOSTORA</b>\n\n"
+        f"Всего платежей: <b>{row['payments_count']}</b>\n"
+        f"Получено Stars: <b>{row['stars_total']:,} ⭐</b>\n"
+        f"Платежей сегодня (UTC): <b>{row['payments_today']}</b>\n"
+        f"Stars сегодня (UTC): <b>{row['stars_today']:,} ⭐</b>\n"
+        f"Начислено покупателям: <b>{row['boost_total']:,} BOOST</b>\n"
+        f"Пользователей: <b>{users['n']}</b>\n\n"
         "Это суммы успешно обработанных платежей, а не баланс для вывода.",
         parse_mode="HTML"
     )
@@ -721,10 +721,10 @@ async def admin_payments_handler(message: Message):
         username = "@" + html.escape(row["username"]) if row["username"] else f"ID {row['user_id']}"
         lines.append(
             f"• {username} — <b>{row['stars']:,} ⭐</b> → "
-            f"{row['boost']:,} BOOST\\n"
+            f"{row['boost']:,} BOOST\n"
             f"<i>{html.escape(str(row['created_at']))}</i>"
         )
-    await message.answer("\\n".join(lines), parse_mode="HTML")
+    await message.answer("\n".join(lines), parse_mode="HTML")
 
 
 @dp.message(Command("user"))
