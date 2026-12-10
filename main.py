@@ -1301,7 +1301,7 @@ async def show_promo_result(message, status, amount=0):
     if status == "success":
         await message.answer(
             f"🎉 <b>Промокод активирован!</b>\nНа баланс начислено <b>+{amount:,} BOOST</b>.",
-            parse_mode="HTML", reply_markup=main_reply_keyboard()
+            parse_mode="HTML", reply_markup=(admin_reply_keyboard() if is_admin(message.from_user.id) else main_reply_keyboard())
         )
     elif status == "already":
         await message.answer("ℹ️ Ты уже активировал этот промокод.")
@@ -2242,7 +2242,7 @@ async def reply_menu_router(message: Message, bot: Bot):
             "🎟 <b>ПРОМОКОДЫ BOOSTORA</b>\n\n"
             "Введи код, который опубликован в канале BOOSTORA News. "
             "У некоторых промокодов ограниченное число активаций — бонус получает тот, кто успеет первым.",
-            parse_mode="HTML", reply_markup=main_reply_keyboard())
+            parse_mode="HTML", reply_markup=(admin_reply_keyboard() if is_admin(uid) else main_reply_keyboard()))
     elif label == "📈 Статистика":
         await stats_command(message)
     elif label == "🏅 Достижения":
