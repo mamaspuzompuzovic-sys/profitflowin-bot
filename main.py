@@ -3200,7 +3200,7 @@ async def reaction_update_handler(event: MessageReactionUpdated, bot: Bot):
             "SELECT * FROM tasks WHERE kind='reaction' AND status='active' AND completed<quantity"
         )).fetchall()
         for task in tasks:
-            match = re.fullmatch(r"https?://(?:www\\.)?t\\.me/([A-Za-z0-9_]{5,})/(\\d+)/?", task["link"])
+            match = re.fullmatch(r"https?://(?:www\.)?t\.me/([A-Za-z0-9_]{5,})/(\d+)/?", task["link"])
             if not match or int(match.group(2)) != event.message_id:
                 continue
             try:
