@@ -1281,7 +1281,17 @@ async def channel_verify_handler(callback: CallbackQuery, bot: Bot):
         status = "completed" if completed >= campaign["quantity"] else "active"
         await db.execute("UPDATE channel_campaigns SET completed=?,remaining_budget=?,status=? WHERE id=?",
                          (completed, remaining, status, campaign_id))
+        referral_notifications = await mark_user_first_task(db, uid)
         await db.commit()
+    for recipient_id, amount, reason in referral_notifications:
+        try:
+            await bot.send_message(
+                recipient_id,
+                f"{reason}! Начислено <b>+{amount:,} BOOST</b>.",
+                parse_mode="HTML"
+            )
+        except Exception:
+            log.info("Growth reward notification could not be delivered")
     await callback.answer(f"Подписка подтверждена! +{campaign['reward']:,} BOOST", show_alert=True)
 
 
@@ -1872,7 +1882,10 @@ async def reply_menu_router(message: Message, bot: Bot):
     elif label == "👑 Купить VIP":
         await message.answer("👑 <b>BOOSTORA VIP</b>\nВыбери тариф:", reply_markup=vip_menu_keyboard(), parse_mode="HTML")
     elif label == "🔗 Рефералы":
-        await message.answer("🔗 <b>Реферальная программа</b>\nПриглашай друзей и получай бонусы по правилам программы.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Моя реферальная ссылка", callback_data="ref")]]), parse_mode="HTML")
+        await message.answer(
+            await referral_dashboard_text(uid, bot),
+            reply_markup=referral_keyboard(), parse_mode="HTML"
+        )
     elif label == "🆘 Помощь":
         await message.answer("🆘 <b>Центр помощи</b>\nОтвет поддержки придёт прямо сюда, в чат с BOOSTORA. Обычно отвечаем до 3 часов.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть поддержку", callback_data="help")]]), parse_mode="HTML")
     elif label == "📜 Правила":
@@ -2915,6 +2928,7 @@ async def review_claim(callback: CallbackQuery, bot: Bot, approve: bool):
             await db.rollback()
             await callback.answer("Только владелец задания может проверить.", show_alert=True)
             return
+        referral_notifications = []
         if approve:
             worker = await (await db.execute(
                 "SELECT banned FROM users WHERE user_id=?", (worker_id,)
@@ -2944,6 +2958,15 @@ async def review_claim(callback: CallbackQuery, bot: Bot, approve: bool):
             await db.execute("UPDATE claims SET status='rejected', reviewed_at=CURRENT_TIMESTAMP WHERE id=?",
                              (claim["id"],))
         await db.commit()
+    for recipient_id, amount, reason in referral_notifications:
+        try:
+            await bot.send_message(
+                recipient_id,
+                f"{reason}! Начислено <b>+{amount:,} BOOST</b>.",
+                parse_mode="HTML"
+            )
+        except Exception:
+            log.info("Growth reward notification could not be delivered")
     try:
         await callback.message.edit_reply_markup(reply_markup=None)
     except TelegramBadRequest:
@@ -3005,19 +3028,131 @@ async def cancel_task_handler(message: Message):
     await message.answer(f"Задание #{task_id} отменено. Возвращено {task['remaining_budget']:,} BOOST.")
 
 
-@dp.callback_query(F.data == "ref")
-async def ref_handler(callback: CallbackQuery, bot: Bot):
+def referral_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📣 Готовый рекламный текст", callback_data="ref_promo")],
+        [InlineKeyboardButton(text="🏆 Рейтинг недели", callback_data="ref_top")],
+        [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="home")],
+    ])
+
+
+async def referral_dashboard_text(user_id, bot):
     me = await bot.get_me()
+    link = f"https://t.me/{me.username}?start=ref_{user_id}"
+    today = datetime.now(timezone.utc).date()
+    week_start = (today - timedelta(days=today.weekday())).isoformat()
     async with db_connect() as db:
         invited = await (await db.execute(
-            "SELECT COUNT(*) AS n FROM users WHERE referrer=?", (callback.from_user.id,))).fetchone()
-    link = f"https://t.me/{me.username}?start=ref_{callback.from_user.id}"
-    await safe_edit(callback.message,
-        "🔗 <b>РЕФЕРАЛЬНАЯ ПРОГРАММА</b>\n\n"
-        f"Приглашено: <b>{invited['n']}</b>\n"
-        "Получай 5% от первого пополнения приглашённого пользователя в BOOST.\n\n"
-        f"Твоя ссылка:\n<code>{link}</code>", back_keyboard())
+            "SELECT COUNT(*) AS n FROM users WHERE referrer=?", (user_id,)
+        )).fetchone()
+        active = await (await db.execute(
+            "SELECT COUNT(*) AS n FROM growth_reward_events "
+            "WHERE referrer_id=? AND reward_type='referral_first_task'", (user_id,)
+        )).fetchone()
+        earned = await (await db.execute(
+            """SELECT COALESCE(SUM(amount),0) AS n FROM boost_ledger
+               WHERE user_id=? AND operation IN
+               ('referral_signup','referral_first_task','referral_milestone','referral_weekly','referral_bonus')""",
+            (user_id,)
+        )).fetchone()
+        weekly = await (await db.execute(
+            "SELECT COUNT(*) AS n FROM growth_reward_events "
+            "WHERE referrer_id=? AND reward_type='referral_first_task' AND date(created_at)>=?",
+            (user_id, week_start)
+        )).fetchone()
+    active_count = active["n"]
+    if active_count < 5:
+        progress = f"До первой награды за активность: <b>{active_count}/5</b>"
+    elif active_count < 10:
+        progress = f"До следующей награды: <b>{active_count}/10</b>"
+    else:
+        progress = "🏆 Оба главных реферальных достижения открыты!"
+    return (
+        "🔗 <b>ТВОЯ РЕФЕРАЛЬНАЯ ПРОГРАММА</b>\n\n"
+        f"👥 Приглашено всего: <b>{invited['n']}</b>\n"
+        f"✅ Активных друзей: <b>{active_count}</b>\n"
+        f"📅 Активировались на этой неделе: <b>{weekly['n']}</b>\n"
+        f"💰 Заработано по рефералам: <b>{earned['n']:,} BOOST</b>\n"
+        f"{progress}\n\n"
+        "<b>Твои награды:</b>\n"
+        f"• Регистрация друга — <b>+{REFERRAL_SIGNUP_REWARD:,} BOOST</b>\n"
+        f"• Первое выполненное задание друга — <b>+{REFERRAL_FIRST_TASK_REWARD:,} BOOST</b>\n"
+        f"• 5 активных друзей — <b>+{REFERRAL_MILESTONES[5]:,} BOOST</b>\n"
+        f"• 10 активных друзей — <b>+{REFERRAL_MILESTONES[10]:,} BOOST</b>\n"
+        "• Дополнительно — <b>5%</b> от первого пополнения друга\n\n"
+        "<b>Бонус новичка:</b> +500 BOOST за регистрацию и ещё +500 BOOST за первое задание.\n"
+        "<b>Активный друг</b> — приглашённый пользователь, чьё первое задание подтверждено.\n\n"
+        "🏆 Еженедельный ТОП-3 получает: 10 000 / 5 000 / 2 500 BOOST.\n\n"
+        f"<b>Твоя персональная ссылка:</b>\n<code>{link}</code>"
+    )
+
+
+async def referral_weekly_leaderboard_text():
+    today = datetime.now(timezone.utc).date()
+    week_start = today - timedelta(days=today.weekday())
+    week_end = week_start + timedelta(days=7)
+    async with db_connect() as db:
+        rows = await (await db.execute(
+            """SELECT e.referrer_id, COUNT(*) AS n, u.username, u.first_name
+               FROM growth_reward_events e
+               JOIN users u ON u.user_id=e.referrer_id
+               WHERE e.reward_type='referral_first_task'
+                 AND date(e.created_at)>=? AND date(e.created_at)<?
+                 AND u.banned=0
+               GROUP BY e.referrer_id,u.username,u.first_name
+               ORDER BY n DESC,e.referrer_id ASC LIMIT 10""",
+            (week_start.isoformat(), week_end.isoformat())
+        )).fetchall()
+    lines = [
+        "🏆 <b>РЕФЕРАЛЬНЫЙ ТОП НЕДЕЛИ</b>",
+        f"Период: {week_start.isoformat()} — {(week_end-timedelta(days=1)).isoformat()}",
+        "",
+    ]
+    medals = ("🥇", "🥈", "🥉")
+    for index, row in enumerate(rows, 1):
+        name = "@" + html.escape(row["username"]) if row["username"] else html.escape(row["first_name"] or f"Участник {row['referrer_id']}")
+        prize = REFERRAL_WEEKLY_REWARDS[index-1] if index <= 3 else 0
+        suffix = f" · приз {prize:,} BOOST" if prize else ""
+        lines.append(f"{medals[index-1] if index <= 3 else str(index)+'.'} {name} — {row['n']} активн.{suffix}")
+    if not rows:
+        lines.append("Пока нет активированных приглашений. Поделись ссылкой и займи первое место!")
+    lines.extend(["", "Награды после завершения недели:", "🥇 10 000 · 🥈 5 000 · 🥉 2 500 BOOST"])
+    return "\n".join(lines)
+
+
+@dp.callback_query(F.data == "ref")
+async def ref_handler(callback: CallbackQuery, bot: Bot):
+    await safe_edit(callback.message, await referral_dashboard_text(callback.from_user.id, bot),
+                    referral_keyboard())
     await callback.answer()
+
+
+@dp.callback_query(F.data == "ref_top")
+async def referral_top_handler(callback: CallbackQuery):
+    await safe_edit(callback.message, await referral_weekly_leaderboard_text(),
+                    InlineKeyboardMarkup(inline_keyboard=[
+                        [InlineKeyboardButton(text="⬅️ К моим рефералам", callback_data="ref")]
+                    ]))
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "ref_promo")
+async def referral_promo_handler(callback: CallbackQuery, bot: Bot):
+    me = await bot.get_me()
+    link = f"https://t.me/{me.username}?start=ref_{callback.from_user.id}"
+    promo = (
+        "🚀 Присоединяйся к BOOSTORA!\n\n"
+        "Выполняй задания и получай BOOST, продвигай свой канал, участвуй в рейтингах "
+        "и открывай достижения. Новичкам — стартовый бонус!\n\n"
+        f"Заходи по моей ссылке: {link}"
+    )
+    await callback.message.answer(
+        "📣 <b>ГОТОВЫЙ ТЕКСТ ДЛЯ ПРИГЛАШЕНИЯ</b>\n\n"
+        f"<code>{html.escape(promo)}</code>\n\n"
+        "Скопируй текст и размести его там, где это уместно. Не рассылай спам.",
+        parse_mode="HTML"
+    )
+    await callback.answer("Текст готов!")
 
 
 @dp.callback_query(F.data.startswith("support_reply_"))
@@ -3737,22 +3872,73 @@ async def vip_reminder_loop(bot: Bot):
         await asyncio.sleep(3600)
 
 
+async def referral_weekly_reward_loop(bot: Bot):
+    """Pay last week's top three referrers once; event keys make retries idempotent."""
+    while True:
+        try:
+            today = datetime.now(timezone.utc).date()
+            this_week = today - timedelta(days=today.weekday())
+            previous_week = this_week - timedelta(days=7)
+            start_s, end_s = previous_week.isoformat(), this_week.isoformat()
+            notifications = []
+            async with db_connect() as db:
+                await db.execute("BEGIN IMMEDIATE")
+                rows = await (await db.execute(
+                    """SELECT e.referrer_id, COUNT(*) AS n
+                       FROM growth_reward_events e
+                       JOIN users u ON u.user_id=e.referrer_id
+                       WHERE e.reward_type='referral_first_task'
+                         AND date(e.created_at)>=? AND date(e.created_at)<?
+                         AND u.banned=0
+                       GROUP BY e.referrer_id
+                       ORDER BY n DESC,e.referrer_id ASC LIMIT 3""",
+                    (start_s, end_s)
+                )).fetchall()
+                for rank, row in enumerate(rows, 1):
+                    amount = REFERRAL_WEEKLY_REWARDS[rank-1]
+                    referrer_id = row["referrer_id"]
+                    if await credit_growth_reward(
+                        db, referrer_id, f"referral_weekly:{start_s}:{referrer_id}",
+                        "referral_weekly", amount,
+                        f"Еженедельная награда за {rank}-е место в реферальном рейтинге",
+                        referrer_id=referrer_id
+                    ):
+                        notifications.append((referrer_id, amount, rank))
+                await db.commit()
+            for referrer_id, amount, rank in notifications:
+                try:
+                    await bot.send_message(
+                        referrer_id,
+                        f"🏆 Ты занял(а) <b>{rank}-е место</b> в реферальном ТОПе за прошлую неделю! "
+                        f"Начислено <b>+{amount:,} BOOST</b>.",
+                        parse_mode="HTML"
+                    )
+                except Exception:
+                    log.info("Weekly referral reward notification could not be delivered")
+        except Exception:
+            log.exception("Referral weekly reward loop failed")
+        await asyncio.sleep(3600)
+
+
 async def main():
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN is not set in Railway Variables.")
     await init_db()
     bot = Bot(token=BOT_TOKEN)
     reminder_task = asyncio.create_task(vip_reminder_loop(bot))
+    referral_task = asyncio.create_task(referral_weekly_reward_loop(bot))
     try:
         await bot.delete_webhook(drop_pending_updates=False)
         log.info("BOOSTORA 2.1 with VIP subscriptions starting; admin configured=%s", bool(ADMIN_ID))
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         reminder_task.cancel()
-        try:
-            await reminder_task
-        except asyncio.CancelledError:
-            pass
+        referral_task.cancel()
+        for task in (reminder_task, referral_task):
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         await bot.session.close()
 
 
