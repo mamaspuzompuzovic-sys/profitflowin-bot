@@ -46,6 +46,7 @@ MIN_REWARD = {"reaction": 750, "subscription": 900}
 MAX_TASKS_PER_USER = 20
 MAX_TASK_QUANTITY = 1000
 VIP_PACKAGES = {7: 50, 30: 150, 90: 400, 180: 700, 365: 1_200}
+VIP_DAILY_BONUS = 0.50
 VIP_XP_BONUS = 0.25
 VIP_REMINDER_DAYS = 3
 TERMS_VERSION = "2026-12-10-v2"
@@ -738,7 +739,7 @@ async def daily_reward_action(user_id):
             return "claimed",0,user["daily_streak"]
         streak = user["daily_streak"]+1 if user["last_daily_date"]==yesterday_s else 1
         vip = bool(user["vip_until"] and user["vip_until"]>datetime.now(timezone.utc).isoformat())
-        reward = int((500+min(streak-1,10)*100)*(1.5 if vip else 1))
+        reward = int((500+min(streak-1,10)*100)*(1+VIP_DAILY_BONUS if vip else 1))
         await db.execute("UPDATE users SET balance=balance+?,daily_streak=?,last_daily_date=? WHERE user_id=?",(reward,streak,today_s,user_id))
         await record_ledger(db,user_id,reward,"daily_reward",f"Ежедневный бонус · серия {streak} дн.",f"daily:{user_id}:{today_s}")
         await db.execute("INSERT INTO daily_rewards(user_id,reward_date,amount,streak) VALUES(?,?,?,?)",(user_id,today_s,reward,streak))
@@ -1858,9 +1859,14 @@ async def task_wizard_text_input(message: Message, bot: Bot):
                     (thread_id,)
                 )
                 await db.commit()
+            vip_row = await (await db.execute(
+                "SELECT vip_until FROM users WHERE user_id=?", (uid,))).fetchone()
+            vip_priority = bool(vip_row and vip_row["vip_until"] and
+                                vip_row["vip_until"] > datetime.now(timezone.utc).isoformat())
             notification = (
+                ("👑 <b>VIP · ПРИОРИТЕТНО</b>\\\\n" if vip_priority else "") +
                 ("📨 <b>НОВОЕ ОБРАЩЕНИЕ В BOOSTORA</b>" if not active_thread else
-                 f"💬 <b>НОВОЕ СООБЩЕНИЕ · ОБРАЩЕНИЕ #{thread_id}</b>") + "\\n"
+                 f"💬 <b>НОВОЕ СООБЩЕНИЕ · ОБРАЩЕНИЕ #{thread_id}</b>") + "\\\\n"
                 f"Пользователь: {html.escape(message.from_user.full_name or 'не указано')}\\n"
                 f"Telegram ID: <code>{uid}</code>\\n"
                 f"Username: {html.escape(username)}\\n\\n"
