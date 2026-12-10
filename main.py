@@ -60,7 +60,9 @@ class SecurityMiddleware(BaseMiddleware):
         # Never drop a Telegram-confirmed payment because of throttling or a
         # user ban applied after the invoice was issued. We must account for
         # money already collected by Telegram even when account access is blocked.
-        if isinstance(event, Message) and event.successful_payment is not None:
+        if isinstance(event, Message) and (
+            event.successful_payment is not None or event.refunded_payment is not None
+        ):
             return await handler(event, data)
 
         if is_admin(user.id):
@@ -147,6 +149,12 @@ async def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
             charge_id TEXT NOT NULL UNIQUE, stars INTEGER NOT NULL,
             boost INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS payment_refunds (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+            charge_id TEXT NOT NULL UNIQUE, stars INTEGER NOT NULL,
+            boost_reversed INTEGER NOT NULL, referral_reversed INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
         )""")
         await db.execute("""CREATE TABLE IF NOT EXISTS boost_ledger (
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
@@ -493,6 +501,97 @@ async def successful_payment_handler(message: Message, bot: Bot):
                 f"💳 Поступил платёж: {stars} ⭐ от пользователя {message.from_user.id}.")
         except Exception:
             pass
+
+
+@dp.message(F.refunded_payment)
+async def refunded_payment_handler(message: Message, bot: Bot):
+    refund = message.refunded_payment
+    charge_id = refund.telegram_payment_charge_id
+    if refund.currency != "XTR" or not charge_id:
+        await log_security_event(message.from_user.id if message.from_user else None,
+                                 "invalid_refund_update", "currency or charge id invalid")
+        return
+
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        payment = await (await db.execute(
+            "SELECT user_id, stars, boost FROM payments WHERE charge_id=?", (charge_id,)
+        )).fetchone()
+        if not payment:
+            await db.execute("INSERT INTO security_events(user_id,event,details) VALUES(?,?,?)",
+                (message.from_user.id if message.from_user else None, "unmatched_refund", f"charge_id={charge_id[:80]}"))
+            await db.commit()
+            if ADMIN_ID:
+                try:
+                    await bot.send_message(ADMIN_ID, "⚠️ Возврат Stars: исходный платёж не найден. "
+                        f"Charge ID: <code>{html.escape(charge_id[:80])}</code>", parse_mode="HTML")
+                except Exception:
+                    log.exception("Failed to notify admin about unmatched refund")
+            return
+        if refund.total_amount != payment["stars"]:
+            await db.execute("INSERT INTO security_events(user_id,event,details) VALUES(?,?,?)",
+                (payment["user_id"], "refund_amount_mismatch",
+                 f"charge_id={charge_id[:80]}; expected={payment['stars']}; received={refund.total_amount}"))
+            await db.commit()
+            if ADMIN_ID:
+                try:
+                    await bot.send_message(ADMIN_ID,
+                        "⚠️ Сумма возврата Stars не совпала с исходным платежом. "
+                        "Автоматическое списание BOOST не выполнено; нужна ручная сверка. "
+                        f"Пользователь: <code>{payment['user_id']}</code>; "
+                        f"ожидалось {payment['stars']} ⭐, получено {refund.total_amount} ⭐.",
+                        parse_mode="HTML")
+                except Exception:
+                    log.exception("Failed to notify admin about refund mismatch")
+            return
+        already = await (await db.execute(
+            "SELECT id FROM payment_refunds WHERE charge_id=?", (charge_id,)
+        )).fetchone()
+        if already:
+            await db.rollback()
+            return
+
+        user_id = payment["user_id"]
+        boost_reversed = payment["boost"]
+        await db.execute("UPDATE users SET balance=balance-? WHERE user_id=?",
+                         (boost_reversed, user_id))
+        await record_ledger(db, user_id, -boost_reversed, "payment_refund",
+            f"Возврат {refund.total_amount} Telegram Stars; непокрытая сумма отражается отрицательным балансом", charge_id)
+        referral = await (await db.execute(
+            "SELECT user_id, SUM(amount) AS amount FROM boost_ledger "
+            "WHERE operation='referral_bonus' AND reference=? GROUP BY user_id", (charge_id,)
+        )).fetchone()
+        referral_reversed = 0
+        if referral and referral["amount"]:
+            referral_reversed = int(referral["amount"])
+            await db.execute("UPDATE users SET balance=balance-? WHERE user_id=?",
+                             (referral_reversed, referral["user_id"]))
+            await record_ledger(db, referral["user_id"], -referral_reversed, "referral_refund",
+                f"Отмена реферального бонуса из-за возврата платежа пользователя {user_id}", charge_id)
+        await db.execute(
+            "INSERT INTO payment_refunds(user_id,charge_id,stars,boost_reversed,referral_reversed) VALUES(?,?,?,?,?)",
+            (user_id, charge_id, refund.total_amount, boost_reversed, referral_reversed))
+        await db.execute("INSERT INTO security_events(user_id,event,details) VALUES(?,?,?)",
+            (user_id, "payment_refunded",
+             f"charge_id={charge_id[:80]}; stars={refund.total_amount}; boost={boost_reversed}; referral={referral_reversed}"))
+        await db.commit()
+
+    try:
+        await bot.send_message(user_id,
+            "↩️ Платёж Telegram Stars возвращён. Начисленные за него BOOST списаны. "
+            "Если BOOST уже были потрачены, баланс может стать отрицательным; "
+            "создание новых заданий будет недоступно до погашения долга.")
+    except Exception:
+        pass
+    if ADMIN_ID:
+        try:
+            await bot.send_message(ADMIN_ID,
+                "↩️ <b>Возврат Stars учтён</b>\n"
+                f"Пользователь: <code>{user_id}</code>\nВозвращено: {refund.total_amount} ⭐\n"
+                f"Списано: {boost_reversed:,} BOOST\nОтменён реферальный бонус: {referral_reversed:,} BOOST\n"
+                f"Charge ID: <code>{html.escape(charge_id[:80])}</code>", parse_mode="HTML")
+        except Exception:
+            log.exception("Failed to notify admin about refund")
 
 
 @dp.callback_query(F.data == "create_help")
@@ -923,6 +1022,34 @@ async def admin_finance_handler(message: Message):
         "Это суммы успешно обработанных платежей, а не баланс для вывода.",
         parse_mode="HTML"
     )
+
+
+@dp.message(Command("audit_finance"))
+async def admin_audit_finance_handler(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    async with db_connect() as db:
+        rows = await (await db.execute("""
+            SELECT u.user_id, u.balance, COALESCE(SUM(l.amount), 0) AS ledger_total
+            FROM users u LEFT JOIN boost_ledger l ON l.user_id=u.user_id
+            GROUP BY u.user_id, u.balance
+            HAVING u.balance != COALESCE(SUM(l.amount), 0)
+            ORDER BY u.user_id LIMIT 50
+        """)).fetchall()
+        counts = await (await db.execute("SELECT COUNT(*) AS n FROM users")).fetchone()
+        refunds = await (await db.execute(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(stars),0) AS stars FROM payment_refunds"
+        )).fetchone()
+    if not rows:
+        await message.answer(f"✅ Сверка BOOST: расхождений не найдено. Пользователей: {counts['n']}.\n"
+                             f"Возвратов Stars: {refunds['n']} на {refunds['stars']} ⭐.")
+        return
+    lines = ["⚠️ <b>РАСХОЖДЕНИЯ ФИНАНСОВОГО ЖУРНАЛА</b>"]
+    for row in rows:
+        delta = row["balance"] - row["ledger_total"]
+        lines.append(f"ID <code>{row['user_id']}</code>: баланс {row['balance']:,}; "
+                     f"журнал {row['ledger_total']:,}; разница {delta:+,} BOOST")
+    await message.answer("\n".join(lines), parse_mode="HTML")
 
 
 @dp.message(Command("ledger"))
