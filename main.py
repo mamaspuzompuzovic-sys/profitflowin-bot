@@ -6,6 +6,7 @@ import math
 import os
 import re
 import shutil
+import sys
 import sqlite3
 import tempfile
 import time
@@ -22,7 +23,7 @@ from aiogram.types import (
     LabeledPrice, PreCheckoutQuery, FSInputFile,
 )
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.INFO, stream=sys.stdout)
 log = logging.getLogger("boostora")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
