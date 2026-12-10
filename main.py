@@ -184,12 +184,22 @@ class SecurityMiddleware(BaseMiddleware):
         # Until the current versions are accepted, only /start and policy/consent
         # callbacks are available. Confirmed payments above are always processed.
         if isinstance(event, Message):
-            allowed_message = (event.text or "").strip().lower().startswith("/start")
+            # Support replies are allowed without accepted terms: support is also
+            # the contact channel for questions about privacy and the rules.
+            support_session = user.id in help_message_states
+            if not support_session:
+                async with db_connect() as db:
+                    support_session = bool(await (await db.execute(
+                        "SELECT 1 FROM support_sessions WHERE user_id=?", (user.id,)
+                    )).fetchone())
+            allowed_message = (event.text or "").strip().lower().startswith("/start") or support_session
             if not allowed_message:
                 await event.answer("🔒 Сначала ознакомься с правилами и политикой конфиденциальности через /start.")
                 return None
         elif isinstance(event, CallbackQuery):
-            allowed_callbacks = {"terms_show", "privacy_show", "consent_accept", "consent_decline", "consent_back", "privacy_request"}
+            # Help and privacy pages must remain reachable even before consent,
+            # so users can ask questions about the policy itself.
+            allowed_callbacks = {"terms_show", "privacy_show", "consent_accept", "consent_decline", "consent_back", "privacy_request", "help", "help_telegram", "help_email", "help_cancel"}
             if event.data not in allowed_callbacks:
                 async with db_connect() as db:
                     consent = await (await db.execute(
@@ -280,6 +290,10 @@ async def init_db():
             resolved_at TEXT
         )""")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_appeals_status ON security_appeals(status, id DESC)")
+        await db.execute("""CREATE TABLE IF NOT EXISTS support_sessions (
+            user_id INTEGER PRIMARY KEY,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""")
         await db.execute("""CREATE TABLE IF NOT EXISTS user_consents (
             user_id INTEGER PRIMARY KEY, terms_version TEXT NOT NULL,
             privacy_version TEXT NOT NULL, accepted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -1148,7 +1162,11 @@ async def task_wizard_text_input(message: Message, bot: Bot):
     if not message.from_user or (message.text or "").startswith("/"):
         return
     uid = message.from_user.id
-    if uid in help_message_states:
+    async with db_connect() as db:
+        support_session = await (await db.execute(
+            "SELECT 1 FROM support_sessions WHERE user_id=?", (uid,)
+        )).fetchone()
+    if uid in help_message_states or support_session:
         body = (message.text or "").strip()
         if not body:
             await message.answer("Отправь текст обращения обычным сообщением.")
@@ -1156,25 +1174,29 @@ async def task_wizard_text_input(message: Message, bot: Bot):
         if len(body) > 4000:
             await message.answer("Сообщение слишком длинное. Максимум — 4 000 символов. Сократи его и отправь ещё раз.")
             return
-        help_message_states.pop(uid, None)
         if not ADMIN_ID:
             await message.answer("⚠️ Обращения в Telegram временно недоступны. Напиши на boostora.help@gmail.com.")
             return
         username = "@" + message.from_user.username if message.from_user.username else "не указан"
+        notification = (
+            "📨 <b>НОВОЕ ОБРАЩЕНИЕ В BOOSTORA</b>\\n"
+            f"Пользователь: {html.escape(message.from_user.full_name or 'не указано')}\\n"
+            f"Telegram ID: <code>{uid}</code>\\n"
+            f"Username: {html.escape(username)}\\n\\n"
+            f"<b>Сообщение:</b>\\n{html.escape(body)}\\n\\n"
+            f'<a href="tg://user?id={uid}">Открыть чат с пользователем</a>'
+        )
         try:
-            await bot.send_message(
-                ADMIN_ID,
-                "📨 <b>НОВОЕ ОБРАЩЕНИЕ В BOOSTORA</b>\\n"
-                f"Пользователь: {html.escape(message.from_user.full_name or 'не указано')}\\n"
-                f"Telegram ID: <code>{uid}</code>\\n"
-                f"Username: {html.escape(username)}\\n\\n"
-                f"<b>Сообщение:</b>\\n{html.escape(body)}\\n\\n"
-                f'<a href="tg://user?id={uid}">Открыть чат с пользователем</a>',
-                parse_mode="HTML")
+            # Deliver directly to the owner's private chat in this Telegram bot.
+            await bot.send_message(chat_id=ADMIN_ID, text=notification, parse_mode="HTML")
+            async with db_connect() as db:
+                await db.execute("DELETE FROM support_sessions WHERE user_id=?", (uid,))
+                await db.commit()
+            help_message_states.pop(uid, None)
             await message.answer("✅ Обращение отправлено администратору BOOSTORA.\\n⏱ Ориентировочное время ответа — до 3 часов.")
         except Exception:
-            log.exception("Failed to deliver BOOSTORA support request")
-            await message.answer("❌ Не удалось отправить обращение. Попробуй позже или напиши на boostora.help@gmail.com.")
+            log.exception("Failed to deliver BOOSTORA support request to ADMIN_ID=%s", ADMIN_ID)
+            await message.answer("❌ Не удалось доставить обращение в Telegram. Попробуй ещё раз или напиши на boostora.help@gmail.com.")
         return
     if uid in channel_create_waiters:
         channel_create_waiters.discard(uid)
@@ -2179,6 +2201,11 @@ async def help_handler(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "help_telegram")
 async def help_telegram_handler(callback: CallbackQuery):
+    async with db_connect() as db:
+        await db.execute(
+            "INSERT INTO support_sessions(user_id) VALUES(?) ON CONFLICT(user_id) DO UPDATE SET created_at=CURRENT_TIMESTAMP",
+            (callback.from_user.id,))
+        await db.commit()
     help_message_states[callback.from_user.id] = True
     await safe_edit(callback.message,
         "💬 <b>ОБРАЩЕНИЕ АДМИНИСТРАТОРУ</b>\\n\\n"
@@ -2208,6 +2235,9 @@ async def help_email_handler(callback: CallbackQuery):
 @dp.callback_query(F.data == "help_cancel")
 async def help_cancel_handler(callback: CallbackQuery):
     help_message_states.pop(callback.from_user.id, None)
+    async with db_connect() as db:
+        await db.execute("DELETE FROM support_sessions WHERE user_id=?", (callback.from_user.id,))
+        await db.commit()
     await help_handler(callback)
 
 
