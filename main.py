@@ -3,6 +3,7 @@ import asyncio
 import math
 import os
 import re
+from html import escape
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
@@ -41,6 +42,7 @@ MIN_REWARD = {
     "reaction": 750,
     "subscription": 900,
 }
+MAX_TASK_REWARD = 10_000_000
 
 dp = Dispatcher()
 
@@ -397,8 +399,7 @@ async def topup_handler(callback: CallbackQuery):
         "не являющаяся денежным балансом.",
         reply_markup=keyboard,
         parse_mode="HTML"
-    )
-    await callback.answer()
+    )    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("buy_"))
@@ -542,6 +543,10 @@ async def create_task_handler(message: Message):
 
     reward = int(reward_text)
     quantity = int(quantity_text)
+
+    if reward > MAX_TASK_REWARD:
+        await message.answer(f"Максимальная награда за действие: {MAX_TASK_REWARD:,} BOOST.")
+        return
 
     if reward < MIN_REWARD[kind]:
         await message.answer(
@@ -721,7 +726,7 @@ async def claim_handler(callback: CallbackQuery):
 
     await callback.message.answer(
         f"Ты взял задание #{task_id}.\n\n"
-        f"Ссылка: {task['link']}\n\n"
+        f"Ссылка: {escape(task['link'])}\n\n"
         f"После выполнения отправь подтверждение:\n"
         f"<code>/proof {task_id} текст_подтверждения</code>",
         parse_mode="HTML"
@@ -781,7 +786,7 @@ async def proof_handler(message: Message, bot: Bot):
             f"📩 <b>Новое подтверждение</b>\n\n"
             f"Задание: #{task_id}\n"
             f"Исполнитель: <code>{message.from_user.id}</code>\n"
-            f"Доказательство: {proof}",
+            f"Доказательство: {escape(proof)}",
             reply_markup=keyboard,
             parse_mode="HTML"
         )
@@ -797,13 +802,16 @@ async def proof_handler(message: Message, bot: Bot):
 @dp.callback_query(F.data.startswith("approve_"))
 async def approve_handler(callback: CallbackQuery, bot: Bot):
     parts = callback.data.split("_")
-
     if len(parts) != 3:
         await callback.answer("Ошибка запроса.", show_alert=True)
         return
 
-    task_id = int(parts[1])
-    worker_id = int(parts[2])
+    try:
+        task_id = int(parts[1])
+        worker_id = int(parts[2])
+    except ValueError:
+        await callback.answer("Некорректные данные заявки.", show_alert=True)
+        return
 
     async with db_connect() as db:
         await db.execute("BEGIN IMMEDIATE")
@@ -1118,8 +1126,8 @@ async def ledger_handler(message: Message):
     lines = ["📒 <b>Последние операции</b>"]
     for row in rows:
         sign = "+" if row["amount"] > 0 else ""
-        lines.append(f"{sign}{row['amount']:,} BOOST — {row['reason']} ({row['created_at']})")
-    await message.answer("\\n".join(lines), parse_mode="HTML")
+        lines.append(f"{sign}{row['amount']:,} BOOST — {escape(row['reason'])} ({escape(row['created_at'])})")
+    await message.answer("\n".join(lines), parse_mode="HTML")
 
 
 
