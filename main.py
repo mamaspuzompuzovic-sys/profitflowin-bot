@@ -4830,7 +4830,7 @@ def news_caption(slot, promo_code=None, promo_uses=None):
         lines.extend([
             "",
             "🎁 <b>ПРОМОКОД ДНЯ</b>",
-            f"<code>{promo_code}</code> — <b>5 000 BOOST</b> первым {promo_uses} участникам!",
+            f"<code>{promo_code}</code> — <b>5 000 BOOST</b>. Лимит активаций: <b>{promo_uses}</b>.",
             "Открой в боте раздел «Промокоды» и введи код."
         ])
     lines.extend(["", '<a href="https://t.me/ProfitFlowinBot">Открыть BOOSTORA</a>'])
