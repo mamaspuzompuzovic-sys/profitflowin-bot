@@ -54,6 +54,7 @@ jobs:
                       notices = await main.mark_user_first_task(db, invitee)
                       await db.commit()
                   assert result["welcome_reward"] == 500
+                  assert result["campaign_reward"] == 10000
                   assert result["inviter_reward"] == 2000
                   assert notices
               async with main.db_connect() as db:
@@ -66,7 +67,8 @@ jobs:
                   duplicate = await main.mark_user_first_task(db, 700000100)
                   assert not duplicate
                   assert inviter_row["balance"] == 78000
-                  assert friend_row["balance"] == 1000
+                  # Includes 500 welcome + 500 first-task + 10,000 campaign BOOST.
+                  assert friend_row["balance"] == 11000
                   rewards = await (await db.execute(
                       "SELECT COUNT(*) AS n FROM growth_reward_events WHERE referrer_id=? AND reward_type='referral_first_task'",
                       (inviter,)
