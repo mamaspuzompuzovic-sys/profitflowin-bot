@@ -303,7 +303,9 @@ async def help_handler(callback: CallbackQuery):
         "ℹ️ <b>Помощь BOOSTORA</b>\n\n"
         "/start — открыть меню\n"
         "/task — создать задание\n"
-        "/proof — отправить подтверждение\n\n"
+        "/proof — отправить подтверждение\n"
+        "/promo — активировать промокод\n"
+        "/ledger — история операций\n\n"
         "Выбирай задания в разделе «Задания», выполняй их "
         "и отправляй доказательство владельцу.",
         parse_mode="HTML"
@@ -315,10 +317,24 @@ async def help_handler(callback: CallbackQuery):
 async def referral_handler(callback: CallbackQuery):
     me = await callback.bot.get_me()
     link = f"https://t.me/{me.username}?start=ref_{callback.from_user.id}"
+    async with db_connect() as db:
+        cursor = await db.execute(
+            "SELECT COUNT(*) AS n FROM users WHERE referrer=?",
+            (callback.from_user.id,)
+        )
+        invited = (await cursor.fetchone())["n"]
+        cursor = await db.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS n FROM referral_rewards WHERE referrer_id=?",
+            (callback.from_user.id,)
+        )
+        earned = (await cursor.fetchone())["n"]
     await callback.message.answer(
         "🔗 <b>Твоя реферальная ссылка</b>\n\n"
         f"<code>{link}</code>\n\n"
-        "Приглашённые пользователи смогут зарегистрироваться по этой ссылке.",
+        f"👥 Приглашено: {invited}\n"
+        f"💎 Получено бонусов: {earned:,} BOOST\n\n"
+        "За первого приглашённого, выполнившего задание с подтверждением, "
+        "начисляется 5 000 BOOST.",
         parse_mode="HTML"
     )
     await callback.answer()
@@ -602,8 +618,17 @@ async def create_task_handler(message: Message):
 async def tasks_handler(callback: CallbackQuery):
     async with db_connect() as db:
         cursor = await db.execute("""
-            SELECT * FROM tasks
-            WHERE status='active' AND completed < quantity
+            SELECT tasks.*,
+                (SELECT COUNT(*) FROM claims c
+                 WHERE c.task_id=tasks.id
+                 AND c.status IN ('claimed', 'submitted')) AS reserved
+            FROM tasks
+            WHERE status='active'
+              AND completed + (
+                SELECT COUNT(*) FROM claims c
+                WHERE c.task_id=tasks.id
+                AND c.status IN ('claimed', 'submitted')
+              ) < quantity
             ORDER BY id DESC LIMIT 10
         """)
         tasks = await cursor.fetchall()
@@ -628,7 +653,7 @@ async def tasks_handler(callback: CallbackQuery):
             f"📌 <b>Задание #{task['id']}</b>\n\n"
             f"Тип: {task['kind']}\n"
             f"Награда: <b>{task['reward']:,} BOOST</b>\n"
-            f"Осталось: {task['quantity'] - task['completed']}\n"
+            f"Свободных мест: {task['quantity'] - task['completed'] - task['reserved']}\n"
             f"Ссылка: {task['link']}",
             reply_markup=keyboard,
             parse_mode="HTML"
