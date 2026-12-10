@@ -694,7 +694,7 @@ async def task_wizard_kind(callback: CallbackQuery):
     await callback.answer()
 
 
-@dp.message(F.text)
+@dp.message(F.text & ~F.text.startswith("/"))
 async def task_wizard_text_input(message: Message):
     if not message.from_user or (message.text or "").startswith("/"):
         return
