@@ -317,6 +317,7 @@ def main_keyboard():
         [InlineKeyboardButton(text="📋 Задания", callback_data="tasks"),
          InlineKeyboardButton(text="🚀 Продвижение каналов", callback_data="channel_market")],
         [InlineKeyboardButton(text="➕ Создать задание", callback_data="create_help")],
+        [InlineKeyboardButton(text="📊 Мои задания", callback_data="task_owner_list")],
         [InlineKeyboardButton(text="🔗 Рефералы", callback_data="ref"),
          InlineKeyboardButton(text="ℹ️ Помощь", callback_data="help")],
     ])
@@ -1296,6 +1297,237 @@ async def resolve_public_channel(bot: Bot, link: str):
     if bot_member.status != "administrator":
         raise PermissionError("Добавь BOOSTORA администратором канала, чтобы проверка подписки работала автоматически.")
     return chat
+
+
+def task_owner_keyboard(task):
+    actions = []
+    if task["status"] == "active":
+        actions.append([InlineKeyboardButton(text="⏸ Поставить на паузу", callback_data=f"task_owner_pause_{task['id']}")])
+        actions.append([InlineKeyboardButton(text="🛑 Отменить и вернуть остаток", callback_data=f"task_owner_cancel_{task['id']}")])
+    elif task["status"] == "paused":
+        actions.append([InlineKeyboardButton(text="▶️ Возобновить", callback_data=f"task_owner_resume_{task['id']}")])
+        actions.append([InlineKeyboardButton(text="🛑 Отменить и вернуть остаток", callback_data=f"task_owner_cancel_{task['id']}")])
+    elif task["status"] in ("completed", "cancelled"):
+        actions.append([InlineKeyboardButton(text="♻️ Восстановить как новое задание", callback_data=f"task_owner_repeat_{task['id']}")])
+    actions += [
+        [InlineKeyboardButton(text="🔄 Обновить", callback_data=f"task_owner_detail_{task['id']}")],
+        [InlineKeyboardButton(text="⬅️ К моим заданиям", callback_data="task_owner_list")]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=actions)
+
+
+@dp.callback_query(F.data == "task_owner_list")
+async def task_owner_list_handler(callback: CallbackQuery):
+    async with db_connect() as db:
+        rows = await (await db.execute("""
+            SELECT id,kind,link,reward,quantity,completed,remaining_budget,status,created_at
+            FROM tasks WHERE owner_id=? ORDER BY id DESC LIMIT 15
+        """, (callback.from_user.id,))).fetchall()
+    if not rows:
+        await safe_edit(callback.message, "📊 <b>МОИ ЗАДАНИЯ</b>\n\nУ тебя пока нет созданных заданий.", main_keyboard())
+        await callback.answer()
+        return
+    labels = {"active":"🟢 активно","paused":"⏸ пауза","completed":"🏁 выполнено","cancelled":"✖️ отменено"}
+    buttons = []
+    for row in rows:
+        kind = "👍" if row["kind"] == "reaction" else "➕"
+        buttons.append([InlineKeyboardButton(
+            text=f"#{row['id']} {kind} · {row['completed']}/{row['quantity']} · {labels.get(row['status'], row['status'])}",
+            callback_data=f"task_owner_detail_{row['id']}")])
+    buttons += [[InlineKeyboardButton(text="➕ Создать задание", callback_data="create_help")],
+                [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="home")]]
+    await safe_edit(callback.message,
+        "📊 <b>МОИ ЗАДАНИЯ</b>\n\nВыбери задание, чтобы посмотреть статистику и управлять им.\n"
+        "Показываю последние 15 заданий — включая завершённые и отменённые.",
+        InlineKeyboardMarkup(inline_keyboard=buttons))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("task_owner_detail_"))
+async def task_owner_detail_handler(callback: CallbackQuery):
+    try:
+        task_id = int(callback.data.rsplit("_", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректный номер.", show_alert=True)
+        return
+    async with db_connect() as db:
+        task = await (await db.execute("""
+            SELECT * FROM tasks WHERE id=? AND owner_id=?
+        """, (task_id, callback.from_user.id))).fetchone()
+        stats = await (await db.execute("""
+            SELECT COUNT(*) AS total,
+                   SUM(CASE WHEN status='claimed' THEN 1 ELSE 0 END) AS claimed,
+                   SUM(CASE WHEN status='submitted' THEN 1 ELSE 0 END) AS submitted,
+                   SUM(CASE WHEN status='approved' THEN 1 ELSE 0 END) AS approved,
+                   SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END) AS rejected
+            FROM claims WHERE task_id=?
+        """, (task_id,))).fetchone()
+    if not task:
+        await callback.answer("Задание не найдено.", show_alert=True)
+        return
+    labels = {"active":"🟢 Активно","paused":"⏸ На паузе","completed":"🏁 Выполнено","cancelled":"✖️ Отменено"}
+    kind = "👍 Реакция" if task["kind"] == "reaction" else "➕ Подписка"
+    await safe_edit(callback.message,
+        f"📊 <b>ЗАДАНИЕ #{task_id}</b>\n\n"
+        f"Статус: <b>{labels.get(task['status'], task['status'])}</b>\n"
+        f"Тип: {kind}\nСсылка: {html.escape(task['link'])}\n"
+        f"Награда: <b>{task['reward']:,} BOOST</b> за выполнение\n"
+        f"Выполнено: <b>{task['completed']}/{task['quantity']}</b>\n"
+        f"Остаток резерва: <b>{task['remaining_budget']:,} BOOST</b>\n\n"
+        f"👥 Взяли: {stats['claimed'] or 0}\n"
+        f"📩 Ожидают проверки: {stats['submitted'] or 0}\n"
+        f"✅ Одобрено: {stats['approved'] or 0}\n"
+        f"❌ Отклонено: {stats['rejected'] or 0}\n\n"
+        "Комиссия за создание не возвращается. При отмене вернётся только неиспользованный резерв.",
+        task_owner_keyboard(task))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("task_owner_pause_"))
+async def task_owner_pause_handler(callback: CallbackQuery):
+    task_id = int(callback.data.rsplit("_", 1)[1])
+    async with db_connect() as db:
+        cur = await db.execute("""
+            UPDATE tasks SET status='paused'
+            WHERE id=? AND owner_id=? AND status='active'
+        """, (task_id, callback.from_user.id))
+        await db.commit()
+    if not cur.rowcount:
+        await callback.answer("Задание уже изменилось или недоступно.", show_alert=True)
+        return
+    await callback.answer("Задание поставлено на паузу.")
+    await task_owner_detail_handler_from_id(callback, task_id)
+
+
+async def task_owner_detail_handler_from_id(callback, task_id):
+    async with db_connect() as db:
+        task = await (await db.execute("SELECT * FROM tasks WHERE id=? AND owner_id=?",
+                                       (task_id, callback.from_user.id))).fetchone()
+        stats = await (await db.execute("""
+            SELECT SUM(CASE WHEN status='claimed' THEN 1 ELSE 0 END) AS claimed,
+                   SUM(CASE WHEN status='submitted' THEN 1 ELSE 0 END) AS submitted,
+                   SUM(CASE WHEN status='approved' THEN 1 ELSE 0 END) AS approved,
+                   SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END) AS rejected
+            FROM claims WHERE task_id=?
+        """, (task_id,))).fetchone()
+    if not task:
+        return
+    labels = {"active":"🟢 Активно","paused":"⏸ На паузе","completed":"🏁 Выполнено","cancelled":"✖️ Отменено"}
+    await safe_edit(callback.message,
+        f"📊 <b>ЗАДАНИЕ #{task_id}</b>\n\nСтатус: <b>{labels.get(task['status'], task['status'])}</b>\n"
+        f"Награда: {task['reward']:,} BOOST · прогресс {task['completed']}/{task['quantity']}\n"
+        f"Остаток резерва: {task['remaining_budget']:,} BOOST\n"
+        f"Взяли: {stats['claimed'] or 0} · ждут проверки: {stats['submitted'] or 0}\n"
+        f"Одобрено: {stats['approved'] or 0} · отклонено: {stats['rejected'] or 0}",
+        task_owner_keyboard(task))
+
+
+@dp.callback_query(F.data.startswith("task_owner_resume_"))
+async def task_owner_resume_handler(callback: CallbackQuery):
+    task_id = int(callback.data.rsplit("_", 1)[1])
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        task = await (await db.execute("""
+            SELECT * FROM tasks WHERE id=? AND owner_id=? AND status='paused'
+        """, (task_id, callback.from_user.id))).fetchone()
+        if not task or task["remaining_budget"] < task["reward"] or task["completed"] >= task["quantity"]:
+            await db.rollback()
+            await callback.answer("Нельзя возобновить: резерв исчерпан или задание завершено.", show_alert=True)
+            return
+        await db.execute("UPDATE tasks SET status='active' WHERE id=?", (task_id,))
+        await db.commit()
+    await callback.answer("Задание снова опубликовано.")
+    await task_owner_detail_handler_from_id(callback, task_id)
+
+
+@dp.callback_query(F.data.startswith("task_owner_cancel_"))
+async def task_owner_cancel_handler(callback: CallbackQuery):
+    task_id = int(callback.data.rsplit("_", 1)[1])
+    await safe_edit(callback.message,
+        f"🛑 <b>ОТМЕНИТЬ ЗАДАНИЕ #{task_id}?</b>\n\n"
+        "Задание исчезнет из каталога, все незавершённые заявки будут закрыты. "
+        "Неиспользованный резерв вернётся на баланс. Комиссия за создание не возвращается.",
+        InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Да, отменить и вернуть остаток", callback_data=f"task_owner_cancel_yes_{task_id}")],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data=f"task_owner_detail_{task_id}")]
+        ]))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("task_owner_cancel_yes_"))
+async def task_owner_cancel_yes_handler(callback: CallbackQuery):
+    task_id = int(callback.data.rsplit("_", 1)[1])
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        task = await (await db.execute("""
+            SELECT * FROM tasks WHERE id=? AND owner_id=? AND status IN ('active','paused')
+        """, (task_id, callback.from_user.id))).fetchone()
+        if not task:
+            await db.rollback()
+            await callback.answer("Задание уже отменено или недоступно.", show_alert=True)
+            return
+        refund = task["remaining_budget"]
+        if refund:
+            await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?",
+                             (refund, callback.from_user.id))
+            await record_ledger(db, callback.from_user.id, refund, "task_refund",
+                                f"Возврат остатка задания #{task_id}", f"task:{task_id}")
+        await db.execute("UPDATE tasks SET status='cancelled',remaining_budget=0 WHERE id=?", (task_id,))
+        await db.execute("""UPDATE claims SET status='cancelled'
+            WHERE task_id=? AND status IN ('claimed','submitted')""", (task_id,))
+        await db.commit()
+    await callback.answer(f"Возвращено {refund:,} BOOST.")
+    await task_owner_detail_handler_from_id(callback, task_id)
+
+
+@dp.callback_query(F.data.startswith("task_owner_repeat_"))
+async def task_owner_repeat_handler(callback: CallbackQuery):
+    task_id = int(callback.data.rsplit("_", 1)[1])
+    uid = callback.from_user.id
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        old = await (await db.execute("""
+            SELECT * FROM tasks WHERE id=? AND owner_id=? AND status IN ('completed','cancelled')
+        """, (task_id, uid))).fetchone()
+        if not old:
+            await db.rollback()
+            await callback.answer("Восстановить можно только завершённое или отменённое задание.", show_alert=True)
+            return
+        budget = old["reward"] * old["quantity"]
+        fee = math.ceil(budget * COMMISSION)
+        total = budget + fee
+        user = await (await db.execute("SELECT balance FROM users WHERE user_id=?", (uid,))).fetchone()
+        active = await (await db.execute(
+            "SELECT COUNT(*) AS n FROM tasks WHERE owner_id=? AND status='active'", (uid,))).fetchone()
+        if not user or user["balance"] < total:
+            await db.rollback()
+            await callback.answer(f"Нужно {total:,} BOOST с учётом комиссии.", show_alert=True)
+            return
+        if active["n"] >= MAX_TASKS_PER_USER:
+            await db.rollback()
+            await callback.answer("Достигнут лимит активных заданий.", show_alert=True)
+            return
+        await db.execute("UPDATE users SET balance=balance-? WHERE user_id=?", (budget, uid))
+        ledger_budget = await record_ledger(db, uid, -budget, "task_budget", f"Повторный запуск задания #{task_id}")
+        await db.execute("UPDATE users SET balance=balance-? WHERE user_id=?", (fee, uid))
+        ledger_fee = await record_ledger(db, uid, -fee, "platform_fee", "Комиссия повторного запуска 10%")
+        cur = await db.execute("""INSERT INTO tasks
+            (owner_id,kind,link,reward,quantity,remaining_budget)
+            VALUES(?,?,?,?,?,?)""",
+            (uid, old["kind"], old["link"], old["reward"], old["quantity"], budget))
+        new_id = cur.lastrowid
+        await db.execute("UPDATE boost_ledger SET reference=? WHERE id IN (?,?)",
+                         (f"task:{new_id}", ledger_budget, ledger_fee))
+        await db.commit()
+    await callback.answer("Новое задание опубликовано.")
+    await safe_edit(callback.message,
+        f"♻️ <b>ЗАДАНИЕ #{new_id} ВОССТАНОВЛЕНО</b>\n\n"
+        f"Резерв: {budget:,} BOOST · комиссия: {fee:,} BOOST.\n"
+        f"Остаток баланса: {user['balance']-total:,} BOOST.",
+        InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📊 Открыть новое задание", callback_data=f"task_owner_detail_{new_id}")],
+            [InlineKeyboardButton(text="⬅️ Мои задания", callback_data="task_owner_list")]
+        ]))
 
 
 @dp.callback_query(F.data == "tasks")
