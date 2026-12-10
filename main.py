@@ -192,6 +192,11 @@ class SecurityMiddleware(BaseMiddleware):
                     support_session = bool(await (await db.execute(
                         "SELECT 1 FROM support_sessions WHERE user_id=?", (user.id,)
                     )).fetchone())
+                    if not support_session:
+                        support_session = bool(await (await db.execute(
+                            "SELECT 1 FROM support_threads WHERE user_id=? AND status='open' LIMIT 1",
+                            (user.id,)
+                        )).fetchone())
             allowed_message = (event.text or "").strip().lower().startswith("/start") or support_session
             if not allowed_message:
                 await event.answer("🔒 Сначала ознакомься с правилами и политикой конфиденциальности через /start.")
@@ -292,6 +297,20 @@ async def init_db():
         await db.execute("CREATE INDEX IF NOT EXISTS idx_appeals_status ON security_appeals(status, id DESC)")
         await db.execute("""CREATE TABLE IF NOT EXISTS support_sessions (
             user_id INTEGER PRIMARY KEY,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS support_threads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            closed_at TEXT
+        )""")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_support_threads_user ON support_threads(user_id, status, id DESC)")
+        await db.execute("""CREATE TABLE IF NOT EXISTS support_reply_states (
+            admin_id INTEGER PRIMARY KEY,
+            thread_id INTEGER NOT NULL,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )""")
         await db.execute("""CREATE TABLE IF NOT EXISTS user_consents (
@@ -1162,11 +1181,64 @@ async def task_wizard_text_input(message: Message, bot: Bot):
     if not message.from_user or (message.text or "").startswith("/"):
         return
     uid = message.from_user.id
+
+    # The owner replies from the bot's own private chat. The selected thread
+    # is stored in SQLite, so a bot restart does not lose the reply target.
+    if is_admin(uid):
+        async with db_connect() as db:
+            reply_state = await (await db.execute(
+                "SELECT thread_id FROM support_reply_states WHERE admin_id=?", (uid,)
+            )).fetchone()
+        if reply_state:
+            reply_text = (message.text or "").strip()
+            if not reply_text:
+                await message.answer("Отправь текст ответа обычным сообщением.")
+                return
+            if len(reply_text) > 4000:
+                await message.answer("Ответ слишком длинный. Максимум — 4 000 символов.")
+                return
+            async with db_connect() as db:
+                thread = await (await db.execute(
+                    "SELECT id,user_id,status FROM support_threads WHERE id=?",
+                    (reply_state["thread_id"],)
+                )).fetchone()
+            if not thread or thread["status"] != "open":
+                async with db_connect() as db:
+                    await db.execute("DELETE FROM support_reply_states WHERE admin_id=?", (uid,))
+                    await db.commit()
+                await message.answer("Это обращение уже закрыто или не найдено. Открой другое обращение.")
+                return
+            try:
+                await bot.send_message(
+                    thread["user_id"],
+                    "💬 <b>Ответ поддержки BOOSTORA</b>\n\n" + html.escape(reply_text),
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                        InlineKeyboardButton(text="✉️ Ответить поддержке", callback_data="help_reply")
+                    ]])
+                )
+                async with db_connect() as db:
+                    await db.execute(
+                        "UPDATE support_threads SET updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (thread["id"],)
+                    )
+                    await db.execute("DELETE FROM support_reply_states WHERE admin_id=?", (uid,))
+                    await db.commit()
+                await message.answer(f"✅ Ответ отправлен пользователю. Обращение #{thread['id']} остаётся открытым.")
+            except Exception:
+                log.exception("Failed to send support reply: thread_id=%s", thread["id"])
+                await message.answer("❌ Не удалось отправить ответ. Проверь, что пользователь не заблокировал бота.")
+            return
+
     async with db_connect() as db:
         support_session = await (await db.execute(
             "SELECT 1 FROM support_sessions WHERE user_id=?", (uid,)
         )).fetchone()
-    if uid in help_message_states or support_session:
+        active_thread = await (await db.execute(
+            "SELECT id FROM support_threads WHERE user_id=? AND status='open' ORDER BY id DESC LIMIT 1",
+            (uid,)
+        )).fetchone()
+    if uid in help_message_states or support_session or active_thread:
         body = (message.text or "").strip()
         if not body:
             await message.answer("Отправь текст обращения обычным сообщением.")
@@ -1178,22 +1250,42 @@ async def task_wizard_text_input(message: Message, bot: Bot):
             await message.answer("⚠️ Обращения в Telegram временно недоступны. Напиши на boostora.help@gmail.com.")
             return
         username = "@" + message.from_user.username if message.from_user.username else "не указан"
-        notification = (
-            "📨 <b>НОВОЕ ОБРАЩЕНИЕ В BOOSTORA</b>\n"
-            f"Пользователь: {html.escape(message.from_user.full_name or 'не указано')}\n"
-            f"Telegram ID: <code>{uid}</code>\n"
-            f"Username: {html.escape(username)}\n\n"
-            f"<b>Сообщение:</b>\n{html.escape(body)}\n\n"
-            f'<a href="tg://user?id={uid}">Открыть чат с пользователем</a>'
-        )
         try:
-            # Deliver directly to the owner's private chat in this Telegram bot.
-            await bot.send_message(chat_id=ADMIN_ID, text=notification, parse_mode="HTML")
+            async with db_connect() as db:
+                if active_thread:
+                    thread_id = active_thread["id"]
+                else:
+                    cur = await db.execute(
+                        "INSERT INTO support_threads(user_id) VALUES(?)", (uid,)
+                    )
+                    thread_id = cur.lastrowid
+                await db.execute(
+                    "UPDATE support_threads SET updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (thread_id,)
+                )
+                await db.commit()
+            notification = (
+                ("📨 <b>НОВОЕ ОБРАЩЕНИЕ В BOOSTORA</b>" if not active_thread else
+                 f"💬 <b>НОВОЕ СООБЩЕНИЕ · ОБРАЩЕНИЕ #{thread_id}</b>") + "\\n"
+                f"Пользователь: {html.escape(message.from_user.full_name or 'не указано')}\\n"
+                f"Telegram ID: <code>{uid}</code>\\n"
+                f"Username: {html.escape(username)}\\n\\n"
+                f"<b>Сообщение:</b>\\n{html.escape(body)}"
+            )
+            admin_kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="↩️ Ответить", callback_data=f"support_reply_{thread_id}"),
+                 InlineKeyboardButton(text="🔒 Закрыть", callback_data=f"support_close_{thread_id}")]
+            ])
+            await bot.send_message(chat_id=ADMIN_ID, text=notification,
+                                   parse_mode="HTML", reply_markup=admin_kb)
             async with db_connect() as db:
                 await db.execute("DELETE FROM support_sessions WHERE user_id=?", (uid,))
                 await db.commit()
             help_message_states.pop(uid, None)
-            await message.answer("✅ Обращение отправлено администратору BOOSTORA.\\n⏱ Ориентировочное время ответа — до 3 часов.")
+            await message.answer(
+                "✅ Сообщение доставлено в поддержку BOOSTORA.\n"
+                "Ответ придёт сюда, в этот чат с ботом. Можешь продолжать переписку здесь."
+            )
         except Exception:
             log.exception("Failed to deliver BOOSTORA support request to ADMIN_ID=%s", ADMIN_ID)
             await message.answer("❌ Не удалось доставить обращение в Telegram. Попробуй ещё раз или напиши на boostora.help@gmail.com.")
@@ -2179,6 +2271,95 @@ async def ref_handler(callback: CallbackQuery, bot: Bot):
         f"Приглашено: <b>{invited['n']}</b>\n"
         "Получай 5% от первого пополнения приглашённого пользователя в BOOST.\n\n"
         f"Твоя ссылка:\n<code>{link}</code>", back_keyboard())
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("support_reply_"))
+async def support_reply_start_handler(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Только владелец бота.", show_alert=True)
+        return
+    try:
+        thread_id = int(callback.data.removeprefix("support_reply_"))
+    except ValueError:
+        await callback.answer("Некорректный номер обращения.", show_alert=True)
+        return
+    async with db_connect() as db:
+        thread = await (await db.execute(
+            "SELECT id,user_id,status FROM support_threads WHERE id=?", (thread_id,)
+        )).fetchone()
+        if thread and thread["status"] == "open":
+            await db.execute(
+                "INSERT INTO support_reply_states(admin_id,thread_id) VALUES(?,?) "
+                "ON CONFLICT(admin_id) DO UPDATE SET thread_id=excluded.thread_id, created_at=CURRENT_TIMESTAMP",
+                (callback.from_user.id, thread_id)
+            )
+            await db.commit()
+    if not thread or thread["status"] != "open":
+        await callback.answer("Обращение уже закрыто или не найдено.", show_alert=True)
+        return
+    await callback.message.answer(
+        f"↩️ <b>Ответ на обращение #{thread_id}</b>\\n"
+        f"Пользователь ID: <code>{thread['user_id']}</code>\\n\\n"
+        "Напиши следующим сообщением текст ответа. Он будет доставлен пользователю через BOOSTORA."
+    )
+    await callback.answer("Режим ответа включён.")
+
+
+@dp.callback_query(F.data.startswith("support_close_"))
+async def support_close_handler(callback: CallbackQuery, bot: Bot):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Только владелец бота.", show_alert=True)
+        return
+    try:
+        thread_id = int(callback.data.removeprefix("support_close_"))
+    except ValueError:
+        await callback.answer("Некорректный номер обращения.", show_alert=True)
+        return
+    async with db_connect() as db:
+        thread = await (await db.execute(
+            "SELECT user_id,status FROM support_threads WHERE id=?", (thread_id,)
+        )).fetchone()
+        if thread and thread["status"] == "open":
+            await db.execute(
+                "UPDATE support_threads SET status='closed', closed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (thread_id,)
+            )
+            await db.execute("DELETE FROM support_reply_states WHERE thread_id=?", (thread_id,))
+            await db.commit()
+    if not thread or thread["status"] != "open":
+        await callback.answer("Обращение уже закрыто.", show_alert=True)
+        return
+    try:
+        await bot.send_message(
+            thread["user_id"],
+            f"🔒 Обращение #{thread_id} закрыто поддержкой BOOSTORA. Если понадобится помощь, создай новое обращение через раздел «Помощь»."
+        )
+    except Exception:
+        log.exception("Could not notify user about closed support thread %s", thread_id)
+    await callback.message.answer(f"🔒 Обращение #{thread_id} закрыто.")
+    await callback.answer("Обращение закрыто.")
+
+
+@dp.callback_query(F.data == "help_reply")
+async def help_reply_handler(callback: CallbackQuery):
+    async with db_connect() as db:
+        thread = await (await db.execute(
+            "SELECT id FROM support_threads WHERE user_id=? AND status='open' ORDER BY id DESC LIMIT 1",
+            (callback.from_user.id,)
+        )).fetchone()
+        if thread:
+            await db.execute(
+                "INSERT INTO support_sessions(user_id) VALUES(?) "
+                "ON CONFLICT(user_id) DO UPDATE SET created_at=CURRENT_TIMESTAMP",
+                (callback.from_user.id,)
+            )
+            await db.commit()
+    if not thread:
+        await callback.answer("Активное обращение не найдено. Создай новое через «Помощь».", show_alert=True)
+        return
+    help_message_states[callback.from_user.id] = True
+    await callback.message.answer("✉️ Напиши сообщение — оно попадёт в твоё открытое обращение.")
     await callback.answer()
 
 
