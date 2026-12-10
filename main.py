@@ -1859,14 +1859,15 @@ async def task_wizard_text_input(message: Message, bot: Bot):
                     (thread_id,)
                 )
                 await db.commit()
-            vip_row = await (await db.execute(
-                "SELECT vip_until FROM users WHERE user_id=?", (uid,))).fetchone()
+            async with db_connect() as db:
+                vip_row = await (await db.execute(
+                    "SELECT vip_until FROM users WHERE user_id=?", (uid,))).fetchone()
             vip_priority = bool(vip_row and vip_row["vip_until"] and
                                 vip_row["vip_until"] > datetime.now(timezone.utc).isoformat())
             notification = (
-                ("👑 <b>VIP · ПРИОРИТЕТНО</b>\\\\n" if vip_priority else "") +
+                ("👑 <b>VIP · ПРИОРИТЕТНО</b>\\n" if vip_priority else "") +
                 ("📨 <b>НОВОЕ ОБРАЩЕНИЕ В BOOSTORA</b>" if not active_thread else
-                 f"💬 <b>НОВОЕ СООБЩЕНИЕ · ОБРАЩЕНИЕ #{thread_id}</b>") + "\\\\n"
+                 f"💬 <b>НОВОЕ СООБЩЕНИЕ · ОБРАЩЕНИЕ #{thread_id}</b>") + "\\n"
                 f"Пользователь: {html.escape(message.from_user.full_name or 'не указано')}\\n"
                 f"Telegram ID: <code>{uid}</code>\\n"
                 f"Username: {html.escape(username)}\\n\\n"
