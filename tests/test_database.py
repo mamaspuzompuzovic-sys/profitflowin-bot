@@ -296,3 +296,96 @@ def test_rejected_claim_releases_slot_and_cannot_be_approved(database):
 )
 def test_task_links_are_limited_to_trusted_telegram_https_hosts(link, expected):
     assert main.is_valid_task_link(link) is expected
+
+
+
+def test_cancel_task_refunds_only_unspent_budget_and_records_ledger(database):
+    async def scenario():
+        async with main.db_connect() as db:
+            await db.execute("INSERT INTO users (user_id, balance) VALUES (10, 100)")
+            await db.execute("""
+                INSERT INTO tasks
+                (owner_id, kind, link, reward, quantity, completed, remaining_budget, status)
+                VALUES (10, 'reaction', 'https://t.me/example', 100, 3, 1, 200, 'active')
+            """)
+            await db.execute("""
+                INSERT INTO claims (task_id, worker_id, status)
+                VALUES (1, 20, 'claimed')
+            """)
+            await db.commit()
+
+        result = await main.cancel_task(10, 1)
+        async with main.db_connect() as db:
+            user = await (await db.execute(
+                "SELECT balance FROM users WHERE user_id=10"
+            )).fetchone()
+            task = await (await db.execute(
+                "SELECT status, remaining_budget FROM tasks WHERE id=1"
+            )).fetchone()
+            claim = await (await db.execute(
+                "SELECT status FROM claims WHERE task_id=1 AND worker_id=20"
+            )).fetchone()
+            ledger = await (await db.execute("""
+                SELECT amount, reason, reference FROM ledger
+                WHERE user_id=10 ORDER BY id DESC LIMIT 1
+            """)).fetchone()
+        return result, user["balance"], tuple(task), claim["status"], tuple(ledger)
+
+    assert run(scenario()) == (
+        ("cancelled", 200), 300, ("cancelled", 0), "cancelled",
+        (200, "task_refund", "task:1")
+    )
+
+
+def test_cancel_task_is_blocked_while_proofs_are_pending(database):
+    async def scenario():
+        async with main.db_connect() as db:
+            await db.execute("INSERT INTO users (user_id, balance) VALUES (10, 100)")
+            await db.execute("""
+                INSERT INTO tasks
+                (owner_id, kind, link, reward, quantity, remaining_budget)
+                VALUES (10, 'reaction', 'https://t.me/example', 100, 1, 100)
+            """)
+            await db.execute("""
+                INSERT INTO claims (task_id, worker_id, status)
+                VALUES (1, 20, 'submitted')
+            """)
+            await db.commit()
+        result = await main.cancel_task(10, 1)
+        async with main.db_connect() as db:
+            balance = (await (await db.execute(
+                "SELECT balance FROM users WHERE user_id=10"
+            )).fetchone())["balance"]
+            status = (await (await db.execute(
+                "SELECT status FROM tasks WHERE id=1"
+            )).fetchone())["status"]
+        return result, balance, status
+
+    assert run(scenario()) == (("pending_reviews", 0), 100, "active")
+
+
+def test_cancel_task_requires_owner_and_cannot_be_repeated(database):
+    async def scenario():
+        async with main.db_connect() as db:
+            await db.execute("INSERT INTO users (user_id, balance) VALUES (10, 0)")
+            await db.execute("""
+                INSERT INTO tasks
+                (owner_id, kind, link, reward, quantity, remaining_budget)
+                VALUES (10, 'reaction', 'https://t.me/example', 100, 1, 100)
+            """)
+            await db.commit()
+        wrong_owner = await main.cancel_task(11, 1)
+        first = await main.cancel_task(10, 1)
+        second = await main.cancel_task(10, 1)
+        async with main.db_connect() as db:
+            balance = (await (await db.execute(
+                "SELECT balance FROM users WHERE user_id=10"
+            )).fetchone())["balance"]
+            refunds = (await (await db.execute(
+                "SELECT COUNT(*) FROM ledger WHERE reason='task_refund'"
+            )).fetchone())[0]
+        return wrong_owner, first, second, balance, refunds
+
+    assert run(scenario()) == (
+        ("not_owner", 0), ("cancelled", 100), ("not_active", 0), 100, 1
+    )
