@@ -289,7 +289,14 @@ async def resolve_required_chats(bot: Bot):
         if not _required_group_numeric_id:
             _required_group_numeric_id = getattr(channel, "linked_chat_id", None)
         if not _required_group_numeric_id:
-            log.error("Membership gate: linked group unavailable; configure REQUIRED_GROUP_ID")
+            async with db_connect() as db:
+                saved = await (await db.execute(
+                    "SELECT value FROM app_settings WHERE key='required_group_id'"
+                )).fetchone()
+            if saved:
+                _required_group_numeric_id = int(saved["value"])
+        if not _required_group_numeric_id:
+            log.error("Membership gate: group ID is not configured; owner must run /setrequiredgroup in the target group")
         else:
             log.info("Membership gate configured: channel=%s group=%s",
                      _required_channel_numeric_id, _required_group_numeric_id)
@@ -487,6 +494,10 @@ async def init_db():
         await db.execute("""CREATE TABLE IF NOT EXISTS user_consents (
             user_id INTEGER PRIMARY KEY, terms_version TEXT NOT NULL,
             privacy_version TEXT NOT NULL, accepted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY, value TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )""")
         await db.execute("""CREATE TABLE IF NOT EXISTS schema_migrations (
             name TEXT PRIMARY KEY, applied_at TEXT DEFAULT CURRENT_TIMESTAMP
@@ -1223,6 +1234,43 @@ async def privacy_request_handler(callback: CallbackQuery, bot: Bot):
     except Exception:
         log.exception("Failed to forward privacy request")
         await callback.answer("Не удалось передать запрос. Попробуй позже.", show_alert=True)
+
+
+@dp.message(Command("setrequiredgroup"))
+async def set_required_group_handler(message: Message, bot: Bot):
+    if not is_admin(message.from_user.id):
+        return
+    if message.chat.type not in ("group", "supergroup"):
+        await message.answer("Эту команду нужно отправить непосредственно в группе BOOSTORA.")
+        return
+    try:
+        me = await bot.get_me()
+        bot_member = await bot.get_chat_member(message.chat.id, me.id)
+        if bot_member.status not in ("administrator", "creator"):
+            await message.answer(
+                "⚠️ Сначала сделай BOOSTORA администратором этой группы, затем повтори команду."
+            )
+            return
+        async with db_connect() as db:
+            await db.execute(
+                """INSERT INTO app_settings(key,value,updated_at)
+                   VALUES('required_group_id',?,CURRENT_TIMESTAMP)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value,
+                     updated_at=CURRENT_TIMESTAMP""",
+                (str(message.chat.id),)
+            )
+            await db.commit()
+        global _required_group_numeric_id
+        _required_group_numeric_id = message.chat.id
+        await message.answer(
+            "✅ <b>Группа BOOSTORA сохранена.</b> Теперь бот сможет проверять членство "
+            "пользователей в канале и этой группе.",
+            parse_mode="HTML"
+        )
+        log.info("Required BOOSTORA group configured by owner: %s", message.chat.id)
+    except Exception:
+        log.exception("Failed to configure required BOOSTORA group")
+        await message.answer("Не удалось сохранить группу. Проверь права бота и повтори команду.")
 
 
 @dp.message(CommandStart())
