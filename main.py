@@ -1323,7 +1323,7 @@ async def finance_handler(message: Message):
                 f"⭐ {row['stars']} Stars → {row['boost']:,} BOOST "
                 f"({escape(row['created_at'])})"
             )
-    await message.answer("\\n".join(lines), parse_mode="HTML")
+    await message.answer("\n".join(lines), parse_mode="HTML")
 
 
 @dp.message(Command("backup"))
