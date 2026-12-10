@@ -84,6 +84,10 @@ async def init_db():
         names = {row["name"] for row in columns}
         if "reviewed_at" not in names:
             await db.execute("ALTER TABLE claims ADD COLUMN reviewed_at TEXT")
+        user_columns = await (await db.execute("PRAGMA table_info(users)")).fetchall()
+        user_names = {row["name"] for row in user_columns}
+        if "referral_paid" not in user_names:
+            await db.execute("ALTER TABLE users ADD COLUMN referral_paid INTEGER NOT NULL DEFAULT 0")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, id)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(task_id, status)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_id)")
@@ -251,14 +255,16 @@ async def successful_payment_handler(message: Message, bot: Bot):
             await message.answer("Этот платёж уже обработан.")
             return
         user = await (await db.execute(
-            "SELECT referrer FROM users WHERE user_id=?", (message.from_user.id,))).fetchone()
+            "SELECT referrer, referral_paid FROM users WHERE user_id=?", (message.from_user.id,))).fetchone()
         await db.execute("""INSERT INTO payments(user_id, charge_id, stars, boost)
             VALUES (?, ?, ?, ?)""",
             (message.from_user.id, payment.telegram_payment_charge_id, stars, boost))
         await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?",
                          (boost, message.from_user.id))
-        referrer = user["referrer"] if user else None
+        referrer = user["referrer"] if user and not user["referral_paid"] else None
         referral_bonus = int(boost * REFERRAL_RATE) if referrer else 0
+        if referrer:
+            await db.execute("UPDATE users SET referral_paid=1 WHERE user_id=?", (message.from_user.id,))
         if referral_bonus:
             await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?",
                              (referral_bonus, referrer))
@@ -575,6 +581,11 @@ async def help_handler(callback: CallbackQuery):
         "• Пользовательский вывод реальных денег не предусмотрен.",
         back_keyboard())
     await callback.answer()
+
+
+@dp.message(Command("id"))
+async def id_handler(message: Message):
+    await message.answer(f"Твой Telegram ID: <code>{message.from_user.id}</code>", parse_mode="HTML")
 
 
 @dp.message(Command("admin"))
