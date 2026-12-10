@@ -1,0 +1,27 @@
+name: Python CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Compile bot
+        run: python -m py_compile main.py
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Validate aiogram Bot API methods
+        run: |
+          python - <<'PY'
+          from aiogram import Bot
+          assert hasattr(Bot, "get_user_chat_boosts")
+          assert hasattr(Bot, "copy_message")
+          print("Telegram task API methods available")
+          PY
