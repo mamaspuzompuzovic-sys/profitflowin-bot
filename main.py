@@ -55,6 +55,9 @@ REFERRAL_MILESTONES = {5: 13_000, 10: 25_000}
 WELCOME_SIGNUP_REWARD = 500
 WELCOME_FIRST_TASK_REWARD = 500
 REFERRAL_WEEKLY_REWARDS = (10_000, 5_000, 2_500)
+PARTNER_COHORT_SIZE = 5
+PARTNER_COMMISSION_RATE = 0.05
+PARTNER_PERIOD_DAYS = 30
 TERMS_VERSION = "2026-12-10-v2"
 PRIVACY_VERSION = "2026-12-10-v2"
 
@@ -404,6 +407,27 @@ async def init_db():
         )""")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_growth_referrals ON growth_reward_events(referrer_id,reward_type,created_at)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_growth_recipient ON growth_reward_events(recipient_id,created_at)")
+        await db.execute("""CREATE TABLE IF NOT EXISTS referral_partner_candidates (
+            referrer_id INTEGER NOT NULL,
+            referred_id INTEGER NOT NULL UNIQUE,
+            activated_at INTEGER NOT NULL,
+            PRIMARY KEY(referrer_id,referred_id)
+        )""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS referral_partner_periods (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            referrer_id INTEGER NOT NULL,
+            period_no INTEGER NOT NULL,
+            starts_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(referrer_id,period_no)
+        )""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS referral_partner_members (
+            period_id INTEGER NOT NULL,
+            referred_id INTEGER NOT NULL UNIQUE,
+            PRIMARY KEY(period_id,referred_id)
+        )""")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_partner_periods_active ON referral_partner_periods(referrer_id,expires_at)")
         await db.execute("""CREATE TABLE IF NOT EXISTS channel_campaigns (
             id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL,
             channel_id INTEGER NOT NULL, channel_title TEXT NOT NULL, channel_link TEXT NOT NULL,
@@ -455,6 +479,78 @@ async def credit_growth_reward(db, recipient_id, event_key, reward_type, amount,
                      (amount, recipient_id))
     await record_ledger(db, recipient_id, amount, reward_type, description, event_key)
     return True
+
+
+async def create_referral_partner_periods(db, referrer_id):
+    """Create one 30-day partner period for each new group of five active invitees."""
+    now = int(time.time())
+    created = []
+    count_row = await (await db.execute(
+        "SELECT COUNT(*) AS n FROM referral_partner_candidates WHERE referrer_id=?",
+        (referrer_id,)
+    )).fetchone()
+    periods_row = await (await db.execute(
+        "SELECT COUNT(*) AS n FROM referral_partner_periods WHERE referrer_id=?",
+        (referrer_id,)
+    )).fetchone()
+    period_no = periods_row["n"] + 1
+    while count_row["n"] >= period_no * PARTNER_COHORT_SIZE:
+        members = await (await db.execute(
+            """SELECT c.referred_id FROM referral_partner_candidates c
+               WHERE c.referrer_id=?
+                 AND NOT EXISTS (
+                     SELECT 1 FROM referral_partner_members m
+                     WHERE m.referred_id=c.referred_id
+                 )
+               ORDER BY c.activated_at,c.referred_id LIMIT ?""",
+            (referrer_id, PARTNER_COHORT_SIZE)
+        )).fetchall()
+        if len(members) < PARTNER_COHORT_SIZE:
+            break
+        expires = now + PARTNER_PERIOD_DAYS * 24 * 60 * 60
+        cur = await db.execute(
+            """INSERT INTO referral_partner_periods
+               (referrer_id,period_no,starts_at,expires_at) VALUES(?,?,?,?)""",
+            (referrer_id, period_no, now, expires)
+        )
+        period_id = cur.lastrowid
+        await db.executemany(
+            "INSERT INTO referral_partner_members(period_id,referred_id) VALUES(?,?)",
+            [(period_id, row["referred_id"]) for row in members]
+        )
+        created.append((period_no, expires))
+        period_no += 1
+    return created
+
+
+async def apply_referral_partner_commission(db, worker_id, earning_amount, earning_ref):
+    """Credit 5% of eligible task earnings to the inviter during the cohort's 30-day window."""
+    if earning_amount <= 0:
+        return None
+    now = int(time.time())
+    row = await (await db.execute(
+        """SELECT p.referrer_id FROM referral_partner_members m
+           JOIN referral_partner_periods p ON p.id=m.period_id
+           JOIN users inviter ON inviter.user_id=p.referrer_id
+           WHERE m.referred_id=? AND p.starts_at<=? AND p.expires_at>?
+             AND inviter.banned=0
+           ORDER BY p.id DESC LIMIT 1""",
+        (worker_id, now, now)
+    )).fetchone()
+    if not row:
+        return None
+    commission = int(earning_amount * PARTNER_COMMISSION_RATE)
+    if commission <= 0:
+        return None
+    referrer_id = row["referrer_id"]
+    event_key = f"partner_commission:{earning_ref}"
+    if await credit_growth_reward(
+        db, referrer_id, event_key, "referral_partner_commission", commission,
+        f"Партнёрские 5% от заработка приглашённого пользователя {worker_id}",
+        referrer_id=referrer_id, referred_id=worker_id
+    ):
+        return referrer_id, commission
+    return None
 
 
 async def activate_new_user_rewards(db, user_id):
@@ -520,14 +616,27 @@ async def mark_user_first_task(db, user_id):
     if not invited:
         return notifications
 
-    if await credit_growth_reward(
+    activated_now = await credit_growth_reward(
         db, referrer_id, f"referral_first_task:{user_id}", "referral_first_task",
         REFERRAL_FIRST_TASK_REWARD,
         f"Приглашённый пользователь {user_id} выполнил первое задание",
         referrer_id=referrer_id, referred_id=user_id
-    ):
+    )
+    if activated_now:
         notifications.append((referrer_id, REFERRAL_FIRST_TASK_REWARD,
                               "✅ Твой друг выполнил первое задание"))
+        candidate = await db.execute(
+            """INSERT OR IGNORE INTO referral_partner_candidates
+               (referrer_id,referred_id,activated_at) VALUES(?,?,?)""",
+            (referrer_id, user_id, int(time.time()))
+        )
+        if candidate.rowcount == 1:
+            for period_no, expires_at in await create_referral_partner_periods(db, referrer_id):
+                notifications.append((
+                    referrer_id, 0,
+                    f"🤝 Партнёрский период №{period_no} активирован на 30 дней. "
+                    "Теперь ты получаешь 5% от заработка пяти новых активных друзей"
+                ))
 
     active = await (await db.execute(
         "SELECT COUNT(*) AS n FROM growth_reward_events "
@@ -1299,9 +1408,17 @@ async def channel_verify_handler(callback: CallbackQuery, bot: Bot):
             await callback.answer("Кампания уже завершена.", show_alert=True)
             return
         await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (campaign["reward"], uid))
+        earning_ref = f"channel_campaign:{campaign_id}:user:{uid}"
         await record_ledger(db, uid, campaign["reward"], "channel_subscription_reward",
-                            f"Награда за подписку на {campaign['channel_title']}",
-                            f"channel_campaign:{campaign_id}:user:{uid}")
+                            f"Награда за подписку на {campaign['channel_title']}", earning_ref)
+        partner_commission = await apply_referral_partner_commission(
+            db, uid, campaign["reward"], earning_ref
+        )
+        if partner_commission:
+            referral_notifications.append((
+                partner_commission[0], partner_commission[1],
+                f"💸 Партнёрская комиссия 5% за активность друга {uid}"
+            ))
         await award_xp(db, uid, 20, "channel_subscription")
         await db.execute("""INSERT INTO channel_campaign_claims(campaign_id,worker_id,status,verified_at)
             VALUES(?,?,'verified',CURRENT_TIMESTAMP)
@@ -2974,9 +3091,17 @@ async def review_claim(callback: CallbackQuery, bot: Bot, approve: bool):
                 return
             await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?",
                              (task["reward"], worker_id))
+            earning_ref = f"claim:{claim['id']}"
             await record_ledger(db, worker_id, task["reward"], "task_reward",
-                                f"Награда за выполнение задания #{task_id}",
-                                f"claim:{claim['id']}")
+                                f"Награда за выполнение задания #{task_id}", earning_ref)
+            partner_commission = await apply_referral_partner_commission(
+                db, worker_id, task["reward"], earning_ref
+            )
+            if partner_commission:
+                referral_notifications.append((
+                    partner_commission[0], partner_commission[1],
+                    f"💸 Партнёрская комиссия 5% за активность друга {worker_id}"
+                ))
             await award_xp(db, worker_id, max(10,min(100,task["reward"]//100)), "task_approved")
             completed = task["completed"] + 1
             remaining = task["remaining_budget"] - task["reward"]
@@ -2985,6 +3110,7 @@ async def review_claim(callback: CallbackQuery, bot: Bot, approve: bool):
                              (completed, remaining, status, task_id))
             await db.execute("UPDATE claims SET status='approved', reviewed_at=CURRENT_TIMESTAMP WHERE id=?",
                              (claim["id"],))
+            referral_notifications.extend(await mark_user_first_task(db, worker_id))
         else:
             await db.execute("UPDATE claims SET status='rejected', reviewed_at=CURRENT_TIMESTAMP WHERE id=?",
                              (claim["id"],))
@@ -3091,6 +3217,26 @@ async def referral_dashboard_text(user_id, bot):
             "WHERE referrer_id=? AND reward_type='referral_first_task' AND date(created_at)>=?",
             (user_id, week_start)
         )).fetchone()
+        partner = await (await db.execute(
+            """SELECT id,period_no,starts_at,expires_at FROM referral_partner_periods
+               WHERE referrer_id=? AND expires_at>? ORDER BY id DESC LIMIT 1""",
+            (user_id, int(time.time()))
+        )).fetchone()
+        partner_candidates = await (await db.execute(
+            """SELECT COUNT(*) AS n FROM referral_partner_candidates c
+               WHERE c.referrer_id=? AND NOT EXISTS(
+                   SELECT 1 FROM referral_partner_members m WHERE m.referred_id=c.referred_id
+               )""", (user_id,)
+        )).fetchone()
+        partner_commissions = await (await db.execute(
+            """SELECT COALESCE(SUM(amount),0) AS n FROM growth_reward_events
+               WHERE recipient_id=? AND reward_type='referral_partner_commission'""",
+            (user_id,)
+        )).fetchone()
+        partner_periods = await (await db.execute(
+            "SELECT COUNT(*) AS n FROM referral_partner_periods WHERE referrer_id=?",
+            (user_id,)
+        )).fetchone()
     active_count = active["n"]
     if active_count < 5:
         progress = f"До первой награды за активность: <b>{active_count}/5</b>"
@@ -3111,6 +3257,15 @@ async def referral_dashboard_text(user_id, bot):
         f"• 5 активных друзей — <b>+{REFERRAL_MILESTONES[5]:,} BOOST</b>\n"
         f"• 10 активных друзей — <b>+{REFERRAL_MILESTONES[10]:,} BOOST</b>\n"
         "• Дополнительно — <b>5%</b> от первого пополнения друга\n\n"
+        "<b>🤝 ПАРТНЁР BOOSTORA</b>\n"
+        f"• Комиссия: <b>{int(PARTNER_COMMISSION_RATE*100)}%</b> от заработка друзей за задания и подтверждённые подписки.\n"
+        f"• Каждые <b>{PARTNER_COHORT_SIZE}</b> новых активных друзей открывают период на <b>{PARTNER_PERIOD_DAYS} дней</b>.\n"
+        f"• Периодов открыто: <b>{partner_periods['n']}</b> · комиссий получено: <b>{partner_commissions['n']:,} BOOST</b>.\n"
+        + (f"• Сейчас активен период №{partner['period_no']} до <b>{datetime.fromtimestamp(partner['expires_at'], timezone.utc).strftime('%d.%m.%Y %H:%M UTC')}</b>.\n"
+           if partner else "• Сейчас активного партнёрского периода нет.\n")
+        + f"• До следующего периода: <b>{partner_candidates['n']}/{PARTNER_COHORT_SIZE}</b> новых активных друзей.\n"
+        "• После окончания периода нужно пригласить ещё 5 новых активных друзей.\n"
+        "<i>Комиссия не начисляется за пополнения, ежедневные бонусы, промокоды и другие бонусные начисления.</i>\n\n"
         "<b>Бонус новичка:</b> +500 BOOST за регистрацию и ещё +500 BOOST за первое задание.\n"
         "<b>Активный друг</b> — приглашённый пользователь, чьё первое задание или подписка в кампании подтверждены.\n\n"
         "🏆 Еженедельный ТОП-3 получает: 10 000 / 5 000 / 2 500 BOOST.\n\n"
