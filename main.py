@@ -796,7 +796,7 @@ async def consent_back_handler(callback: CallbackQuery):
 
 
 @dp.callback_query(F.data == "consent_accept")
-async def consent_accept_handler(callback: CallbackQuery):
+async def consent_accept_handler(callback: CallbackQuery, bot: Bot):
     async with db_connect() as db:
         await db.execute("BEGIN IMMEDIATE")
         await db.execute("""INSERT INTO user_consents(user_id,terms_version,privacy_version,accepted_at)
@@ -808,7 +808,7 @@ async def consent_accept_handler(callback: CallbackQuery):
         await db.commit()
     if growth["inviter_reward"] and growth["referrer"]:
         try:
-            await callback.bot.send_message(
+            await bot.send_message(
                 growth["referrer"],
                 f"🎉 Новый участник принял правила BOOSTORA! Начислено "
                 f"<b>+{growth['inviter_reward']:,} BOOST</b>.",
@@ -3106,13 +3106,13 @@ async def referral_dashboard_text(user_id, bot):
         f"💰 Заработано по рефералам: <b>{earned['n']:,} BOOST</b>\n"
         f"{progress}\n\n"
         "<b>Твои награды:</b>\n"
-        f"• Регистрация друга — <b>+{REFERRAL_SIGNUP_REWARD:,} BOOST</b>\n"
+        f"• Друг зарегистрировался и принял правила — <b>+{REFERRAL_SIGNUP_REWARD:,} BOOST</b>\n"
         f"• Первое выполненное задание друга — <b>+{REFERRAL_FIRST_TASK_REWARD:,} BOOST</b>\n"
         f"• 5 активных друзей — <b>+{REFERRAL_MILESTONES[5]:,} BOOST</b>\n"
         f"• 10 активных друзей — <b>+{REFERRAL_MILESTONES[10]:,} BOOST</b>\n"
         "• Дополнительно — <b>5%</b> от первого пополнения друга\n\n"
         "<b>Бонус новичка:</b> +500 BOOST за регистрацию и ещё +500 BOOST за первое задание.\n"
-        "<b>Активный друг</b> — приглашённый пользователь, чьё первое задание подтверждено.\n\n"
+        "<b>Активный друг</b> — приглашённый пользователь, чьё первое задание или подписка в кампании подтверждены.\n\n"
         "🏆 Еженедельный ТОП-3 получает: 10 000 / 5 000 / 2 500 BOOST.\n\n"
         f"<b>Твоя персональная ссылка:</b>\n<code>{link}</code>"
     )
