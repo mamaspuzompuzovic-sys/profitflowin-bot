@@ -361,6 +361,9 @@ async def init_db():
             user_id INTEGER NOT NULL, reward_date TEXT NOT NULL, amount INTEGER NOT NULL,
             streak INTEGER NOT NULL DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY(user_id,reward_date))""")
+        daily_columns = await (await db.execute("PRAGMA table_info(daily_rewards)")).fetchall()
+        if "streak" not in {row["name"] for row in daily_columns}:
+            await db.execute("ALTER TABLE daily_rewards ADD COLUMN streak INTEGER NOT NULL DEFAULT 1")
         await db.execute("""CREATE TABLE IF NOT EXISTS promo_codes (
             code TEXT PRIMARY KEY, amount INTEGER NOT NULL CHECK(amount>0),
             max_uses INTEGER NOT NULL CHECK(max_uses>0), used_count INTEGER NOT NULL DEFAULT 0,
