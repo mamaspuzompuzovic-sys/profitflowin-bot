@@ -758,11 +758,11 @@ async def proof_handler(message: Message, bot: Bot):
             await message.answer("Активное задание не найдено.")
             return
 
-        await db.execute("""
+        cursor = await db.execute("""
             UPDATE claims SET status='submitted', proof=?
             WHERE id=? AND status='claimed'
         """, (proof, claim["id"]))
-        if db.total_changes == 0:
+        if cursor.rowcount == 0:
             await db.rollback()
             await message.answer("Подтверждение уже отправлено.")
             return
