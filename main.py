@@ -55,6 +55,11 @@ TASK_KIND_SHORT = {"subscription":"➕","views":"👁","reaction":"👍","group"
 MAX_TASKS_PER_USER = 20
 MAX_TASK_QUANTITY = 1000
 VIP_PACKAGES = {7: 50, 30: 150, 90: 400, 180: 700, 365: 1_200}
+SHOP_BADGES = {
+    "blue": {"name": "Синий значок", "emoji": "🔹", "price": 5_000, "description": "Аккуратный значок участника."},
+    "gold": {"name": "Золотой значок", "emoji": "🌟", "price": 15_000, "description": "Особый золотой статус в профиле."},
+    "elite": {"name": "Элитный значок", "emoji": "💠", "price": 35_000, "description": "Редкий значок BOOSTORA ELITE."},
+}
 VIP_DAILY_BONUS = 0.50
 VIP_XP_BONUS = 0.25
 VIP_REMINDER_DAYS = 3
@@ -576,6 +581,11 @@ async def init_db():
         await db.execute("""CREATE TABLE IF NOT EXISTS user_achievements (
             user_id INTEGER NOT NULL, achievement TEXT NOT NULL,
             awarded_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(user_id,achievement))""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS user_badges (
+            user_id INTEGER NOT NULL, badge_id TEXT NOT NULL,
+            purchased_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            equipped INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(user_id,badge_id))""")
         await db.execute("""CREATE TABLE IF NOT EXISTS growth_reward_events (
             event_key TEXT PRIMARY KEY, recipient_id INTEGER NOT NULL,
             referrer_id INTEGER, referred_id INTEGER,
@@ -944,7 +954,7 @@ async def auto_ban_user(user_id, reason, bot=None):
             "INSERT INTO security_events(user_id,event,details) VALUES(?,?,?)",
             (user_id, "auto_ban", reason[:300]))
         await db.commit()
-    if ADMIN_ID and bot:
+    if admin_ids() and bot:
         try:
             await bot.send_message(
                 ADMIN_ID,
@@ -1034,6 +1044,7 @@ def main_keyboard():
         [InlineKeyboardButton(text="👤 Профиль", callback_data="profile"),
          InlineKeyboardButton(text="💎 Пополнить", callback_data="topup")],
         [InlineKeyboardButton(text="👑 BOOSTORA VIP", callback_data="vip")],
+        [InlineKeyboardButton(text="🛍 Магазин BOOST", callback_data="shop")],
         [InlineKeyboardButton(text="🎁 Ежедневный бонус", callback_data="daily"),
          InlineKeyboardButton(text="🏆 Рейтинг", callback_data="leaderboard")],
         [InlineKeyboardButton(text="📋 Задания", callback_data="tasks"),
@@ -1054,7 +1065,7 @@ def main_reply_keyboard():
             [KeyboardButton(text="📋 Задания"), KeyboardButton(text="🚀 Продвижение")],
             [KeyboardButton(text="➕ Создать задание"), KeyboardButton(text="📊 Мои задания")],
             [KeyboardButton(text="👤 Профиль"), KeyboardButton(text="💎 Пополнить")],
-            [KeyboardButton(text="👑 Купить VIP")],
+            [KeyboardButton(text="👑 Купить VIP"), KeyboardButton(text="🛍 Магазин BOOST")],
             [KeyboardButton(text="🎁 Ежедневный бонус"), KeyboardButton(text="🏆 Рейтинг")],
             [KeyboardButton(text="🎟 Промокоды"), KeyboardButton(text="📈 Статистика")],
             [KeyboardButton(text="🏅 Достижения")],
@@ -1079,7 +1090,7 @@ def admin_reply_keyboard():
         ],
         resize_keyboard=True,
         is_persistent=True,
-        input_field_placeholder="Панель владельца BOOSTORA…",
+        input_field_placeholder="Панель администратора BOOSTORA…",
     )
 
 
@@ -1091,6 +1102,26 @@ def back_keyboard():
 
 def is_admin(user_id):
     return (ADMIN_ID > 0 and user_id == ADMIN_ID) or user_id in SUPERADMIN_IDS
+
+
+def admin_ids():
+    """Return every configured in-bot administrator exactly once."""
+    ids = set(SUPERADMIN_IDS)
+    if ADMIN_ID > 0:
+        ids.add(ADMIN_ID)
+    return sorted(ids)
+
+
+async def notify_admins(bot, text, **kwargs):
+    """Deliver an administrative notification to both the owner and co-admin."""
+    delivered = 0
+    for admin_id in admin_ids():
+        try:
+            await bot.send_message(chat_id=admin_id, text=text, **kwargs)
+            delivered += 1
+        except Exception:
+            log.exception("Could not notify BOOSTORA admin_id=%s", admin_id)
+    return delivered
 
 def parse_topup_invoice(payload):
     """Return the configured Stars package, or None for an invalid invoice payload."""
@@ -1222,11 +1253,11 @@ async def consent_decline_handler(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "privacy_request")
 async def privacy_request_handler(callback: CallbackQuery, bot: Bot):
-    if not ADMIN_ID:
+    if not admin_ids():
         await callback.answer("Канал обработки запросов не настроен. Обратись к владельцу бота.", show_alert=True)
         return
     try:
-        await bot.send_message(ADMIN_ID,
+        await notify_admins(bot,
             "📨 <b>Запрос по персональным данным BOOSTORA</b>\n"
             f"Telegram ID: <code>{callback.from_user.id}</code>\n"
             f"Username: @{html.escape(callback.from_user.username or 'не указан')}\n"
@@ -1241,8 +1272,8 @@ async def privacy_request_handler(callback: CallbackQuery, bot: Bot):
 @dp.message(Command("promoteadmin"))
 async def promote_secondary_admin_handler(message: Message, bot: Bot):
     # Only the configured primary owner can grant Telegram chat administrator rights.
-    if not ADMIN_ID or message.from_user.id != ADMIN_ID:
-        await message.answer("⛔ Команда доступна только владельцу BOOSTORA.")
+    if not is_admin(message.from_user.id):
+        await message.answer("⛔ Команда доступна только администраторам BOOSTORA.")
         return
     parts = (message.text or "").split()
     if len(parts) != 2 or not parts[1].isdigit() or int(parts[1]) != 1720305622:
@@ -1370,7 +1401,7 @@ async def start_handler(message: Message):
         await send_subscription_gate(message.bot, message.from_user.id, membership_reason)
         return
     if is_admin(message.from_user.id):
-        await message.answer("🛡 <b>Панель владельца BOOSTORA</b>\nИспользуй кнопки меню ниже.", reply_markup=admin_reply_keyboard(), parse_mode="HTML")
+        await message.answer("🛡 <b>Панель администратора BOOSTORA</b>\nИспользуй кнопки меню ниже.", reply_markup=admin_reply_keyboard(), parse_mode="HTML")
     await message.answer(
         "✨ <b>BOOSTORA</b>\nПлатформа заданий и вознаграждений.\n\n"
         "Выполняй задания, получай BOOST или создавай собственные.\n"
@@ -1655,16 +1686,97 @@ async def profile_handler(callback: CallbackQuery):
     vip_active=bool(user["vip_until"] and user["vip_until"]>datetime.now(timezone.utc).isoformat())
     async with db_connect() as db:
         achievements=await (await db.execute("SELECT COUNT(*) AS n FROM user_achievements WHERE user_id=?",(user["user_id"],))).fetchone()
+        badge=await (await db.execute("SELECT badge_id FROM user_badges WHERE user_id=? AND equipped=1 LIMIT 1",(user["user_id"],))).fetchone()
+    badge_label = (SHOP_BADGES.get(badge["badge_id"], {}).get("emoji", "") + " " + SHOP_BADGES.get(badge["badge_id"], {}).get("name", "")) if badge else "не выбран"
     await safe_edit(callback.message,
         "👤 <b>ТВОЙ ПРОФИЛЬ</b>\n\n"
         f"🆔 ID: <code>{user['user_id']}</code>\n💎 Баланс: <b>{user['balance']:,} BOOST</b>\n"
         f"⭐ Уровень: <b>{user['level']}</b> · {user['xp']:,} XP\n🔥 Серия: <b>{user['daily_streak']} дн.</b>\n"
-        f"👑 VIP: <b>{'активен до ' + user['vip_until'][:10] if vip_active else 'нет'}</b>\n🏅 Достижений: <b>{achievements['n']}</b>\n"
+        f"👑 VIP: <b>{'активен до ' + user['vip_until'][:10] if vip_active else 'нет'}</b>\n"
+        f"🎖 Значок: <b>{html.escape(badge_label)}</b>\n🏅 Достижений: <b>{achievements['n']}</b>\n"
         f"⚠️ Предупреждения: {user['warnings']}\n📅 В системе: {html.escape(str(user['joined_at']))}",
         main_keyboard())
     await callback.answer()
 
 
+
+
+@dp.callback_query(F.data == "shop")
+async def shop_handler(callback: CallbackQuery):
+    async with db_connect() as db:
+        owned_rows = await (await db.execute(
+            "SELECT badge_id,equipped FROM user_badges WHERE user_id=?", (callback.from_user.id,)
+        )).fetchall()
+    owned = {row["badge_id"]: bool(row["equipped"]) for row in owned_rows}
+    lines = ["🛍 <b>МАГАЗИН BOOSTORA</b>", "", "Покупай оформление профиля за внутренние BOOST. Покупки навсегда остаются в твоём аккаунте.", ""]
+    buttons = []
+    for badge_id, item in SHOP_BADGES.items():
+        if badge_id not in owned:
+            status = f"Цена: {item['price']:,} BOOST"
+            action = f"shop_buy_{badge_id}"
+            button = f"Купить {item['emoji']} · {item['price']:,}"
+        elif owned[badge_id]:
+            status = "Установлен в профиле"
+            action = f"shop_equip_{badge_id}"
+            button = f"✅ {item['emoji']} Установлен"
+        else:
+            status = "Уже куплен"
+            action = f"shop_equip_{badge_id}"
+            button = f"Надеть {item['emoji']}"
+        lines.append(f"{item['emoji']} <b>{item['name']}</b> — {html.escape(item['description'])}\n{status}")
+        buttons.append([InlineKeyboardButton(text=button, callback_data=action)])
+    buttons.append([InlineKeyboardButton(text="⬅️ Главное меню", callback_data="home")])
+    await safe_edit(callback.message, "\n\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("shop_buy_"))
+async def shop_buy_handler(callback: CallbackQuery):
+    badge_id = callback.data.removeprefix("shop_buy_")
+    item = SHOP_BADGES.get(badge_id)
+    if not item:
+        await callback.answer("Такого товара нет.", show_alert=True)
+        return
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        user = await (await db.execute("SELECT balance FROM users WHERE user_id=?", (callback.from_user.id,))).fetchone()
+        already = await (await db.execute("SELECT 1 FROM user_badges WHERE user_id=? AND badge_id=?", (callback.from_user.id, badge_id))).fetchone()
+        if not user:
+            await db.rollback()
+            await callback.answer("Сначала запусти BOOSTORA через /start.", show_alert=True)
+            return
+        if already:
+            await db.rollback()
+            await callback.answer("Этот значок уже куплен. Его можно надеть в магазине.", show_alert=True)
+            return
+        if user["balance"] < item["price"]:
+            await db.rollback()
+            await callback.answer(f"Не хватает {item['price']-user['balance']:,} BOOST.", show_alert=True)
+            return
+        await db.execute("UPDATE users SET balance=balance-? WHERE user_id=?", (item["price"], callback.from_user.id))
+        await db.execute("INSERT INTO user_badges(user_id,badge_id,equipped) VALUES(?,?,0)", (callback.from_user.id, badge_id))
+        await record_ledger(db, callback.from_user.id, -item["price"], "shop_badge_purchase", f"Покупка: {item['name']}", f"shop_badge:{badge_id}")
+        await db.commit()
+    await shop_handler(callback)
+    await callback.answer(f"Куплено: {item['name']}!")
+
+
+@dp.callback_query(F.data.startswith("shop_equip_"))
+async def shop_equip_handler(callback: CallbackQuery):
+    badge_id = callback.data.removeprefix("shop_equip_")
+    if badge_id not in SHOP_BADGES:
+        await callback.answer("Такого значка нет.", show_alert=True)
+        return
+    async with db_connect() as db:
+        owned = await (await db.execute("SELECT 1 FROM user_badges WHERE user_id=? AND badge_id=?", (callback.from_user.id, badge_id))).fetchone()
+        if not owned:
+            await callback.answer("Сначала купи этот значок.", show_alert=True)
+            return
+        await db.execute("UPDATE user_badges SET equipped=0 WHERE user_id=?", (callback.from_user.id,))
+        await db.execute("UPDATE user_badges SET equipped=1 WHERE user_id=? AND badge_id=?", (callback.from_user.id, badge_id))
+        await db.commit()
+    await shop_handler(callback)
+    await callback.answer("Значок установлен в профиле.")
 
 
 CHANNEL_SUB_REWARD = 1200
@@ -2099,9 +2211,9 @@ async def successful_payment_handler(message: Message, bot: Bot):
             "Тебе доступны +50% к ежедневному бонусу, +25% XP, VIP-достижения, "
             "отдельный рейтинг и приоритетная поддержка.",
             parse_mode="HTML", reply_markup=main_keyboard())
-        if ADMIN_ID:
+        if admin_ids():
             try:
-                await bot.send_message(ADMIN_ID,
+                await notify_admins(bot,
                     f"👑 Продан BOOSTORA VIP: {stars} ⭐ · {vip_days} дней · пользователь <code>{message.from_user.id}</code>.",
                     parse_mode="HTML")
             except Exception:
@@ -2123,7 +2235,7 @@ async def successful_payment_handler(message: Message, bot: Bot):
         # A malformed payment update is logged and escalated, but is not
         # sufficient evidence to ban a user: payment updates are generated by
         # Telegram, so repeated mismatches can also indicate an integration bug.
-        if count and count["n"] == 3 and ADMIN_ID:
+        if count and count["n"] == 3 and admin_ids():
             try:
                 await bot.send_message(
                     ADMIN_ID,
@@ -2184,9 +2296,9 @@ async def successful_payment_handler(message: Message, bot: Bot):
                 parse_mode="HTML")
         except Exception:
             pass
-    if ADMIN_ID:
+    if admin_ids():
         try:
-            await bot.send_message(ADMIN_ID,
+            await notify_admins(bot,
                 f"💳 Поступил платёж: {stars} ⭐ от пользователя {message.from_user.id}.")
         except Exception:
             pass
@@ -2216,9 +2328,9 @@ async def refunded_payment_handler(message: Message, bot: Bot):
                         (vip_payment["user_id"], "vip_refund_amount_mismatch",
                          f"charge_id={charge_id[:80]}; expected={vip_payment['stars']}; received={refund.total_amount}"))
                     await db.commit()
-                    if ADMIN_ID:
+                    if admin_ids():
                         try:
-                            await bot.send_message(ADMIN_ID, "⚠️ Сумма возврата VIP не совпала с исходным платежом. Требуется ручная сверка.")
+                            await notify_admins(bot, "⚠️ Сумма возврата VIP не совпала с исходным платежом. Требуется ручная сверка.")
                         except Exception:
                             pass
                     return
@@ -2246,9 +2358,9 @@ async def refunded_payment_handler(message: Message, bot: Bot):
                     await bot.send_message(user_id, "↩️ Возврат за VIP подтверждён. Срок VIP сокращён на оплаченные дни.")
                 except Exception:
                     pass
-                if ADMIN_ID:
+                if admin_ids():
                     try:
-                        await bot.send_message(ADMIN_ID,
+                        await notify_admins(bot,
                             f"↩️ Возврат VIP учтён: {refund.total_amount} ⭐ · пользователь {user_id}.")
                     except Exception:
                         pass
@@ -2256,9 +2368,9 @@ async def refunded_payment_handler(message: Message, bot: Bot):
             await db.execute("INSERT INTO security_events(user_id,event,details) VALUES(?,?,?)",
                 (message.from_user.id if message.from_user else None, "unmatched_refund", f"charge_id={charge_id[:80]}"))
             await db.commit()
-            if ADMIN_ID:
+            if admin_ids():
                 try:
-                    await bot.send_message(ADMIN_ID, "⚠️ Возврат Stars: исходный платёж не найден. "
+                    await notify_admins(bot, "⚠️ Возврат Stars: исходный платёж не найден. "
                         f"Charge ID: <code>{html.escape(charge_id[:80])}</code>", parse_mode="HTML")
                 except Exception:
                     log.exception("Failed to notify admin about unmatched refund")
@@ -2268,9 +2380,9 @@ async def refunded_payment_handler(message: Message, bot: Bot):
                 (payment["user_id"], "refund_amount_mismatch",
                  f"charge_id={charge_id[:80]}; expected={payment['stars']}; received={refund.total_amount}"))
             await db.commit()
-            if ADMIN_ID:
+            if admin_ids():
                 try:
-                    await bot.send_message(ADMIN_ID,
+                    await notify_admins(bot,
                         "⚠️ Сумма возврата Stars не совпала с исходным платежом. "
                         "Автоматическое списание BOOST не выполнено; нужна ручная сверка. "
                         f"Пользователь: <code>{payment['user_id']}</code>; "
@@ -2318,9 +2430,9 @@ async def refunded_payment_handler(message: Message, bot: Bot):
             "создание новых заданий будет недоступно до погашения долга.")
     except Exception:
         pass
-    if ADMIN_ID:
+    if admin_ids():
         try:
-            await bot.send_message(ADMIN_ID,
+            await notify_admins(bot,
                 "↩️ <b>Возврат Stars учтён</b>\n"
                 f"Пользователь: <code>{user_id}</code>\nВозвращено: {refund.total_amount} ⭐\n"
                 f"Списано: {boost_reversed:,} BOOST\nОтменён реферальный бонус: {referral_reversed:,} BOOST\n"
@@ -2446,7 +2558,7 @@ async def task_wizard_kind(callback: CallbackQuery):
 @dp.message(F.text.in_({
     "📋 Задания", "🚀 Продвижение", "➕ Создать задание", "📊 Мои задания",
     "👤 Профиль", "💎 Пополнить", "👑 Купить VIP", "🎁 Ежедневный бонус", "🏆 Рейтинг",
-    "🎟 Промокоды", "📈 Статистика", "🏅 Достижения", "🔗 Рефералы", "🆘 Помощь",
+    "🎟 Промокоды", "📈 Статистика", "🏅 Достижения", "🔗 Рефералы", "🆘 Помощь", "🛍 Магазин BOOST",
     "📜 Правила", "🔒 Конфиденциальность", "🏠 Главное меню",
     "📨 Обращения", "🛠 Админ-панель", "💰 Финансы", "💳 Платежи",
     "🎁 Начислить BOOST", "✖️ Отменить ответ"
@@ -2459,7 +2571,7 @@ async def reply_menu_router(message: Message, bot: Bot):
         return
     if label == "🏠 Главное меню":
         if is_admin(uid):
-            await message.answer("🛡 <b>Панель владельца</b>\nВыбери нужный раздел или продолжай отвечать на обращение.", reply_markup=admin_reply_keyboard(), parse_mode="HTML")
+            await message.answer("🛡 <b>Панель администратора</b>\nВыбери нужный раздел или продолжай отвечать на обращение.", reply_markup=admin_reply_keyboard(), parse_mode="HTML")
         else:
             await message.answer("✨ <b>BOOSTORA</b>\nВыбери раздел в меню ниже.", reply_markup=main_reply_keyboard(), parse_mode="HTML")
     elif label == "👤 Профиль":
@@ -2501,6 +2613,8 @@ async def reply_menu_router(message: Message, bot: Bot):
         await message.answer("💎 <b>Пополнение BOOST</b>\nВыбери пакет Telegram Stars. Платёж поступает владельцу сервиса, BOOST зачисляется на твой внутренний баланс.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Выбрать пакет", callback_data="topup")]]), parse_mode="HTML")
     elif label == "👑 Купить VIP":
         await message.answer("👑 <b>BOOSTORA VIP</b>\nВыбери тариф:", reply_markup=vip_menu_keyboard(), parse_mode="HTML")
+    elif label == "🛍 Магазин BOOST":
+        await message.answer("🛍 <b>Магазин BOOSTORA</b>\nВыбирай оформление профиля за BOOST.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть магазин", callback_data="shop")]]), parse_mode="HTML")
     elif label == "🔗 Рефералы":
         await message.answer(
             await referral_dashboard_text(uid, bot),
@@ -2530,7 +2644,7 @@ async def reply_menu_router(message: Message, bot: Bot):
             await message.answer("Сейчас открытых обращений нет.")
     elif label == "🛠 Админ-панель":
         await admin_handler(message)
-        await message.answer("⌨️ Панель владельца", reply_markup=admin_reply_keyboard())
+        await message.answer("⌨️ Панель администратора", reply_markup=admin_reply_keyboard())
     elif label == "💰 Финансы":
         await message.answer("💰 <b>Финансы</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть финансы", callback_data="admin_open_finance")]]), parse_mode="HTML")
     elif label == "💳 Платежи":
@@ -2624,7 +2738,7 @@ async def task_wizard_text_input(message: Message, bot: Bot):
         if len(body) > 4000:
             await message.answer("Сообщение слишком длинное. Максимум — 4 000 символов. Сократи его и отправь ещё раз.")
             return
-        if not ADMIN_ID:
+        if not admin_ids():
             await message.answer("⚠️ Обращения в Telegram временно недоступны. Напиши на boostora.help@gmail.com.")
             return
         username = "@" + message.from_user.username if message.from_user.username else "не указан"
@@ -2660,8 +2774,10 @@ async def task_wizard_text_input(message: Message, bot: Bot):
                 [InlineKeyboardButton(text="↩️ Ответить", callback_data=f"support_reply_{thread_id}"),
                  InlineKeyboardButton(text="🔒 Закрыть", callback_data=f"support_close_{thread_id}")]
             ])
-            await bot.send_message(chat_id=ADMIN_ID, text=notification,
-                                   parse_mode="HTML", reply_markup=admin_kb)
+            delivered = await notify_admins(bot, text=notification,
+                                             parse_mode="HTML", reply_markup=admin_kb)
+            if not delivered:
+                raise RuntimeError("No administrator could receive the support message")
             async with db_connect() as db:
                 await db.execute("DELETE FROM support_sessions WHERE user_id=?", (uid,))
                 await db.commit()
@@ -2671,7 +2787,7 @@ async def task_wizard_text_input(message: Message, bot: Bot):
                 "Ответ придёт сюда, в этот чат с ботом. Можешь продолжать переписку здесь."
             )
         except Exception:
-            log.exception("Failed to deliver BOOSTORA support request to ADMIN_ID=%s", ADMIN_ID)
+            log.exception("Failed to deliver BOOSTORA support request to administrators=%s", admin_ids())
             await message.answer("❌ Не удалось доставить обращение в Telegram. Попробуй ещё раз или напиши на boostora.help@gmail.com.")
         return
     if uid in channel_create_waiters:
@@ -4360,7 +4476,7 @@ async def backup_handler(message: Message, bot: Bot):
         await asyncio.to_thread(create_sqlite_backup, DB_PATH, backup_path)
         filename = f"BOOSTORA_backup_{time.strftime('%Y%m%d_%H%M%S')}.sqlite3"
         await bot.send_document(
-            chat_id=ADMIN_ID,
+            chat_id=message.from_user.id,
             document=FSInputFile(backup_path, filename=filename),
             caption="🗄 Резервная копия базы BOOSTORA. Храни файл в безопасном месте."
         )
@@ -4392,7 +4508,7 @@ async def admin_handler(message: Message):
          InlineKeyboardButton(text="💳 Платежи", callback_data="admin_open_payments")],
         [InlineKeyboardButton(text="📒 Проверить журнал", callback_data="admin_ledger_prompt")],
     ])
-    await message.answer("⌨️ <b>Панель владельца BOOSTORA</b>", reply_markup=admin_reply_keyboard(), parse_mode="HTML")
+    await message.answer("⌨️ <b>Панель администратора BOOSTORA</b>", reply_markup=admin_reply_keyboard(), parse_mode="HTML")
     await message.answer(
         "🛡 <b>BOOSTORA ADMIN</b>\n\n"
         f"Пользователей: {users['n']}\nЗаданий: {tasks['n']}\n"
@@ -4650,7 +4766,7 @@ async def appeal_handler(message: Message):
         await db.commit()
     await log_security_event(user_id, "appeal_submitted", f"appeal_id={appeal_id}")
     await message.answer(f"📨 Апелляция #{appeal_id} отправлена администратору.")
-    if ADMIN_ID:
+    if admin_ids():
         try:
             await message.bot.send_message(
                 ADMIN_ID, f"📨 <b>Новая апелляция #{appeal_id}</b>\n"
