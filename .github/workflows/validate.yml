@@ -24,3 +24,5 @@ jobs:
         run: python -m py_compile main.py
       - name: Smoke-test application import
         run: python -c "import main; print('BOOSTORA import OK')"
+      - name: Run SQLite regression tests
+        run: pytest -q
