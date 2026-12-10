@@ -475,3 +475,37 @@ def test_withdrawal_request_cannot_be_cancelled_by_another_user(database):
         return wrong_user, balance_owner, balance_other, status
 
     assert run(scenario()) == (("not_pending", 0), 600, 1000, "pending")
+
+
+
+def test_database_backup_is_restorable_and_contains_committed_wal_data(database, tmp_path):
+    backup_path = tmp_path / "restored-copy.sqlite3"
+
+    async def scenario():
+        async with main.db_connect() as db:
+            await db.execute("INSERT INTO users (user_id, username, balance) VALUES (77, 'snapshot', 98765)")
+            await db.execute("""
+                INSERT INTO ledger (user_id, amount, reason, reference)
+                VALUES (77, 98765, 'test_snapshot', 'backup-test')
+            """)
+            await db.commit()
+        await main.create_database_backup(str(backup_path))
+
+    run(scenario())
+
+    with sqlite3.connect(backup_path) as db:
+        user = db.execute(
+            "SELECT username, balance FROM users WHERE user_id=77"
+        ).fetchone()
+        ledger = db.execute(
+            "SELECT amount, reason, reference FROM ledger WHERE user_id=77"
+        ).fetchone()
+        tables = {
+            row[0] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+
+    assert user == ("snapshot", 98765)
+    assert ledger == (98765, "test_snapshot", "backup-test")
+    assert "withdrawal_requests" in tables
