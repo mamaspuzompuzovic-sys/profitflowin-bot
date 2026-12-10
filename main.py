@@ -42,7 +42,9 @@ STAR_PACKAGES = {stars: stars * 1_550 for stars in (
     2_250, 2_500, 2_750, 3_000, 3_250, 3_500, 3_750,
     4_000, 4_250, 4_500, 4_750, 5_000
 )}
-MIN_REWARD = {"reaction": 750, "subscription": 900}
+MIN_REWARD = {"reaction": 750, "subscription": 900, "views": 500, "group": 900, "bot": 750, "boost": 1_500}
+TASK_KIND_LABELS = {"subscription":"➕ Подписки","views":"👁 Просмотры","reaction":"👍 Реакции","group":"👥 Группы","bot":"🤖 Боты","boost":"🚀 Boost"}
+TASK_KIND_SHORT = {"subscription":"➕","views":"👁","reaction":"👍","group":"👥","bot":"🤖","boost":"🚀"}
 MAX_TASKS_PER_USER = 20
 MAX_TASK_QUANTITY = 1000
 VIP_PACKAGES = {7: 50, 30: 150, 90: 400, 180: 700, 365: 1_200}
@@ -1892,14 +1894,18 @@ async def create_help_handler(callback: CallbackQuery):
             stage='type',updated_at=CURRENT_TIMESTAMP""", (callback.from_user.id,))
         await db.commit()
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="👍 Реакция", callback_data="tw_kind_reaction")],
-        [InlineKeyboardButton(text="➕ Подписка", callback_data="tw_kind_subscription")],
+        [InlineKeyboardButton(text="➕ Подписка", callback_data="tw_kind_subscription"),
+         InlineKeyboardButton(text="👁 Просмотры", callback_data="tw_kind_views")],
+        [InlineKeyboardButton(text="👍 Реакции", callback_data="tw_kind_reaction"),
+         InlineKeyboardButton(text="👥 Группы", callback_data="tw_kind_group")],
+        [InlineKeyboardButton(text="🤖 Боты", callback_data="tw_kind_bot"),
+         InlineKeyboardButton(text="🚀 Boost", callback_data="tw_kind_boost")],
         [InlineKeyboardButton(text="✖️ Отмена", callback_data="tw_cancel")]])
     await safe_edit(callback.message,
         "➕ <b>СОЗДАНИЕ ЗАДАНИЯ · ШАГ 1/5</b>\n\n"
-        "Выбери действие исполнителя:\n"
-        "👍 Реакция — поставить реакцию на публикацию.\n"
-        "➕ Подписка — подписаться на канал.", kb)
+        "Выбери тип задания:\n"
+        "➕ Подписки · 👁 Просмотры · 👍 Реакции\n"
+        "👥 Группы · 🤖 Запуск ботов · 🚀 Telegram Boost.", kb)
     await callback.answer()
 
 
@@ -1950,7 +1956,7 @@ async def show_task_confirmation(message, user_id):
         [InlineKeyboardButton(text="✖️ Отмена", callback_data="tw_cancel")]])
     await message.answer(
         "🧾 <b>ШАГ 5/5 · ПРОВЕРКА</b>\n\n"
-        f"Тип: {'Реакция' if draft['kind']=='reaction' else 'Подписка'}\n"
+        f"Тип: {TASK_KIND_LABELS.get(draft['kind'], draft['kind'])}\n"
         f"Ссылка: {html.escape(draft['link'])}\n"
         f"Награда: {draft['reward']:,} BOOST × {draft['quantity']}\n\n"
         f"Бюджет: {budget:,} BOOST\nКомиссия 10%: {fee:,} BOOST\n"
@@ -1971,7 +1977,14 @@ async def task_wizard_kind(callback: CallbackQuery):
         await db.commit()
     await safe_edit(callback.message,
         "🔗 <b>ШАГ 2/5 · ССЫЛКА</b>\n\n"
-        "Отправь ссылку на публикацию или канал (https://t.me/...). Для подписки сначала добавь BOOSTORA администратором канала — так Telegram сможет автоматически проверять участников.",
+        + {
+            "subscription": "Отправь публичную ссылку на канал. BOOSTORA должен быть администратором.",
+            "views": "Отправь ссылку на конкретный пост https://t.me/channel/123. Бот отправит его копию в чат исполнителя. Telegram не сообщает боту факт прочтения.",
+            "reaction": "Отправь ссылку на публикацию. Подтверждение — скриншот реакции.",
+            "group": "Отправь публичную ссылку на группу. Добавь BOOSTORA администратором для проверки вступления.",
+            "bot": "Отправь ссылку на стороннего бота. Исполнитель нажмёт Start, пройдёт капчу и пришлёт скриншот.",
+            "boost": "Отправь публичную ссылку на канал или группу. Добавь BOOSTORA администратором для проверки Boost."
+        }.get(kind, "Отправь ссылку на задание."),
         InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="✖️ Отмена", callback_data="tw_cancel")]]))
     await callback.answer()
@@ -2283,16 +2296,22 @@ async def task_wizard_text_input(message: Message, bot: Bot):
         if not re.fullmatch(r"https?://\S+", link) or len(link) > 500:
             await message.answer("Отправь корректную ссылку, начинающуюся с http:// или https://.")
             return
-        if draft["kind"] == "subscription":
+        if draft["kind"] in ("subscription", "group", "boost"):
             try:
                 await resolve_public_channel(bot, link)
             except (ValueError, PermissionError) as exc:
-                await message.answer("❌ " + str(exc) + "\nПроверь ссылку, добавь BOOSTORA администратором канала и отправь ссылку повторно.")
+                await message.answer("❌ " + str(exc) + "\nПроверь ссылку и права администратора BOOSTORA.")
                 return
             except Exception:
-                log.exception("Could not validate subscription task channel")
-                await message.answer("❌ Не удалось проверить канал. Убедись, что он публичный и BOOSTORA добавлен администратором.")
+                log.exception("Could not validate task target")
+                await message.answer("❌ Не удалось проверить объект Telegram. Убедись, что ссылка публичная и BOOSTORA — администратор.")
                 return
+        if draft["kind"] == "views" and not re.fullmatch(r"https?://(?:www\.)?t\.me/[A-Za-z0-9_]{5,}/\d+/?", link):
+            await message.answer("Для просмотра нужна ссылка на конкретный пост: https://t.me/channel/123")
+            return
+        if draft["kind"] == "bot" and not re.fullmatch(r"https?://(?:www\.)?t\.me/[A-Za-z0-9_]{5,}(?:\?start=[A-Za-z0-9_-]+)?/?", link):
+            await message.answer("Для задания боту нужна ссылка вида https://t.me/SomeBot?start=код")
+            return
         async with db_connect() as db:
             await db.execute("UPDATE task_drafts SET link=?,stage='reward' WHERE user_id=?",
                              (link, message.from_user.id))
@@ -2467,21 +2486,27 @@ async def create_task_handler(message: Message):
         return
     _, kind, link, reward_text, quantity_text = parts
     if kind not in MIN_REWARD:
-        await message.answer("Тип задания: reaction или subscription.")
+        await message.answer("Тип: subscription, views, reaction, group, bot или boost.")
         return
     if not re.fullmatch(r"https?://\S+", link) or len(link) > 500:
         await message.answer("Укажи корректную ссылку http:// или https://.")
         return
-    if kind == "subscription":
+    if kind in ("subscription", "group", "boost"):
         try:
             await resolve_public_channel(message.bot, link)
         except (ValueError, PermissionError) as exc:
             await message.answer("❌ " + str(exc))
             return
         except Exception:
-            log.exception("Could not validate subscription task channel")
-            await message.answer("❌ Не удалось проверить канал. Убедись, что он публичный и BOOSTORA добавлен администратором.")
+            log.exception("Could not validate task target")
+            await message.answer("❌ Не удалось проверить объект Telegram. Убедись, что ссылка публичная и BOOSTORA добавлен администратором.")
             return
+    if kind == "views" and not re.fullmatch(r"https?://(?:www\.)?t\.me/[A-Za-z0-9_]{5,}/\d+/?", link):
+        await message.answer("Для просмотров нужна ссылка на пост: https://t.me/channel/123")
+        return
+    if kind == "bot" and not re.fullmatch(r"https?://(?:www\.)?t\.me/[A-Za-z0-9_]{5,}(?:\?start=[A-Za-z0-9_-]+)?/?", link):
+        await message.answer("Для задания боту нужна ссылка вида https://t.me/SomeBot?start=код")
+        return
     if not reward_text.isdigit() or not quantity_text.isdigit():
         await message.answer("Награда и количество должны быть целыми числами.")
         return
@@ -2580,7 +2605,7 @@ async def task_owner_list_handler(callback: CallbackQuery):
     labels = {"active":"🟢 активно","paused":"⏸ пауза","completed":"🏁 выполнено","cancelled":"✖️ отменено"}
     buttons = []
     for row in rows:
-        kind = "👍" if row["kind"] == "reaction" else "➕"
+        kind = TASK_KIND_SHORT.get(row["kind"], "📌")
         buttons.append([InlineKeyboardButton(
             text=f"#{row['id']} {kind} · {row['completed']}/{row['quantity']} · {labels.get(row['status'], row['status'])}",
             callback_data=f"task_owner_detail_{row['id']}")])
@@ -2616,7 +2641,7 @@ async def task_owner_detail_handler(callback: CallbackQuery):
         await callback.answer("Задание не найдено.", show_alert=True)
         return
     labels = {"active":"🟢 Активно","paused":"⏸ На паузе","completed":"🏁 Выполнено","cancelled":"✖️ Отменено"}
-    kind = "👍 Реакция" if task["kind"] == "reaction" else "➕ Подписка"
+    kind = TASK_KIND_LABELS.get(task["kind"], task["kind"])
     await safe_edit(callback.message,
         f"📊 <b>ЗАДАНИЕ #{task_id}</b>\n\n"
         f"Статус: <b>{labels.get(task['status'], task['status'])}</b>\n"
@@ -2824,7 +2849,7 @@ async def task_open_handler(callback: CallbackQuery):
     if not task or task["owner_id"] == callback.from_user.id or task["quantity"] - task["completed"] - pending["n"] <= 0:
         await callback.answer("Задание больше недоступно.", show_alert=True)
         return
-    kind_text = "👍 Поставить реакцию" if task["kind"] == "reaction" else "➕ Подписаться на канал"
+    kind_text = TASK_KIND_LABELS.get(task["kind"], task["kind"])
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="▶️ Взять задание", callback_data=f"claim_{task_id}")],
         [InlineKeyboardButton(text="🔗 Открыть публикацию", url=task["link"])],
