@@ -196,6 +196,57 @@ async def get_user(user_id):
         return await cursor.fetchone()
 
 
+async def cancel_task(user_id, task_id):
+    """Cancel an active task and refund its unspent reward reserve atomically."""
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute(
+            "SELECT * FROM tasks WHERE id=?", (task_id,)
+        )
+        task = await cursor.fetchone()
+        if not task:
+            await db.rollback()
+            return "not_found", 0
+        if task["owner_id"] != user_id:
+            await db.rollback()
+            return "not_owner", 0
+        if task["status"] != "active":
+            await db.rollback()
+            return "not_active", 0
+
+        cursor = await db.execute(
+            "SELECT COUNT(*) AS n FROM claims WHERE task_id=? AND status='submitted'",
+            (task_id,)
+        )
+        if (await cursor.fetchone())["n"]:
+            await db.rollback()
+            return "pending_reviews", 0
+
+        refund = task["remaining_budget"]
+        await db.execute(
+            "UPDATE claims SET status='cancelled' WHERE task_id=? AND status='claimed'",
+            (task_id,)
+        )
+        await db.execute(
+            "UPDATE tasks SET status='cancelled', remaining_budget=0 WHERE id=? AND status='active'",
+            (task_id,)
+        )
+        if refund:
+            cursor = await db.execute(
+                "UPDATE users SET balance=balance+? WHERE user_id=?",
+                (refund, user_id)
+            )
+            if cursor.rowcount != 1:
+                await db.rollback()
+                return "user_missing", 0
+            await db.execute("""
+                INSERT INTO ledger (user_id, amount, reason, reference)
+                VALUES (?, ?, 'task_refund', ?)
+            """, (user_id, refund, f"task:{task_id}"))
+        await db.commit()
+        return "cancelled", refund
+
+
 def main_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -320,7 +371,7 @@ async def help_handler(callback: CallbackQuery):
     await callback.message.answer(
         "ℹ️ <b>Помощь BOOSTORA</b>\n\n"
         "/start — открыть меню\n"
-        "/task — создать задание\n"
+        "/task — создать задание\n/cancel_task ID — отменить задание и вернуть остаток\n"
         "/proof — отправить подтверждение\n"
         "/promo — активировать промокод\n"
         "/ledger — история операций\n\n"
@@ -543,6 +594,33 @@ async def successful_payment_handler(message: Message):
 # =========================================================
 # Tasks
 # =========================================================
+
+@dp.message(Command("cancel_task"))
+async def cancel_task_handler(message: Message):
+    if await is_banned(message.from_user.id):
+        await message.answer("⛔ Доступ ограничен.")
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer("Формат: /cancel_task ID")
+        return
+    status, refund = await cancel_task(message.from_user.id, int(parts[1]))
+    messages = {
+        "not_found": "Задание не найдено.",
+        "not_owner": "Отменить задание может только его владелец.",
+        "not_active": "Это задание уже закрыто или отменено.",
+        "pending_reviews": "Сначала обработай все отправленные доказательства. Отмена пока невозможна.",
+        "user_missing": "Не удалось выполнить возврат: аккаунт владельца не найден.",
+    }
+    if status == "cancelled":
+        await message.answer(
+            f"🛑 Задание отменено. Возвращено: <b>{refund:,} BOOST</b>.\n"
+            "Уже выплаченные награды не возвращаются.",
+            parse_mode="HTML"
+        )
+    else:
+        await message.answer(messages.get(status, "Не удалось отменить задание."))
+
 
 @dp.message(Command("task"))
 async def create_task_handler(message: Message):
