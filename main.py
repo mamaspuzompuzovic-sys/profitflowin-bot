@@ -457,6 +457,36 @@ async def credit_growth_reward(db, recipient_id, event_key, reward_type, amount,
     return True
 
 
+async def activate_new_user_rewards(db, user_id):
+    """Credit welcome and referral signup rewards only after the user accepts the rules."""
+    user = await (await db.execute(
+        "SELECT referrer,banned FROM users WHERE user_id=?", (user_id,)
+    )).fetchone()
+    if not user or user["banned"]:
+        return {"welcome_reward": 0, "referrer": None, "inviter_reward": 0}
+    welcome_reward = 0
+    inviter_reward = 0
+    if await credit_growth_reward(
+        db, user_id, f"welcome_signup:{user_id}", "welcome_signup",
+        WELCOME_SIGNUP_REWARD, "Стартовый бонус нового пользователя",
+        referred_id=user_id
+    ):
+        welcome_reward = WELCOME_SIGNUP_REWARD
+    referrer_id = user["referrer"]
+    if referrer_id and await credit_growth_reward(
+        db, referrer_id, f"referral_signup:{user_id}", "referral_signup",
+        REFERRAL_SIGNUP_REWARD,
+        f"Новый пользователь {user_id} зарегистрировался по реферальной ссылке",
+        referrer_id=referrer_id, referred_id=user_id
+    ):
+        inviter_reward = REFERRAL_SIGNUP_REWARD
+    return {
+        "welcome_reward": welcome_reward,
+        "referrer": referrer_id,
+        "inviter_reward": inviter_reward,
+    }
+
+
 async def mark_user_first_task(db, user_id):
     """Award launch welcome bonus and referral activation rewards once per new user."""
     user = await (await db.execute(
@@ -604,28 +634,12 @@ async def register_user(user_id, username=None, first_name=None, referrer=None):
         is_new = cur.rowcount == 1
         await db.execute("UPDATE users SET username=?, first_name=? WHERE user_id=?",
                          (username, first_name, user_id))
-        welcome_reward = 0
-        inviter_reward = 0
-        if is_new:
-            if await credit_growth_reward(
-                db, user_id, f"welcome_signup:{user_id}", "welcome_signup",
-                WELCOME_SIGNUP_REWARD, "Стартовый бонус нового пользователя",
-                referred_id=user_id
-            ):
-                welcome_reward = WELCOME_SIGNUP_REWARD
-            if valid_referrer and await credit_growth_reward(
-                db, valid_referrer, f"referral_signup:{user_id}", "referral_signup",
-                REFERRAL_SIGNUP_REWARD,
-                f"Новый пользователь {user_id} зарегистрировался по твоей ссылке",
-                referrer_id=valid_referrer, referred_id=user_id
-            ):
-                inviter_reward = REFERRAL_SIGNUP_REWARD
         await db.commit()
         return {
             "is_new": is_new,
             "referrer": valid_referrer if is_new else None,
-            "welcome_reward": welcome_reward,
-            "inviter_reward": inviter_reward,
+            "welcome_reward": 0,
+            "inviter_reward": 0,
         }
 
 
@@ -784,14 +798,30 @@ async def consent_back_handler(callback: CallbackQuery):
 @dp.callback_query(F.data == "consent_accept")
 async def consent_accept_handler(callback: CallbackQuery):
     async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
         await db.execute("""INSERT INTO user_consents(user_id,terms_version,privacy_version,accepted_at)
             VALUES(?,?,?,CURRENT_TIMESTAMP)
             ON CONFLICT(user_id) DO UPDATE SET terms_version=excluded.terms_version,
             privacy_version=excluded.privacy_version, accepted_at=CURRENT_TIMESTAMP""",
             (callback.from_user.id, TERMS_VERSION, PRIVACY_VERSION))
+        growth = await activate_new_user_rewards(db, callback.from_user.id)
         await db.commit()
+    if growth["inviter_reward"] and growth["referrer"]:
+        try:
+            await callback.bot.send_message(
+                growth["referrer"],
+                f"🎉 Новый участник принял правила BOOSTORA! Начислено "
+                f"<b>+{growth['inviter_reward']:,} BOOST</b>.",
+                parse_mode="HTML"
+            )
+        except Exception:
+            log.info("Referral signup notification could not be delivered")
+    bonus_note = (
+        f"\n\n🎁 Стартовый бонус новичка: <b>+{growth['welcome_reward']:,} BOOST</b>."
+        if growth["welcome_reward"] else ""
+    )
     await safe_edit(callback.message,
-        "✅ <b>Согласие сохранено.</b>\nТеперь доступны все разделы BOOSTORA.", main_keyboard())
+        "✅ <b>Согласие сохранено.</b>\nТеперь доступны все разделы BOOSTORA." + bonus_note, main_keyboard())
     await callback.message.answer("⌨️ Главное меню BOOSTORA", reply_markup=main_reply_keyboard())
     await callback.answer("Добро пожаловать!")
 
@@ -935,6 +965,7 @@ async def achievements_text(user_id):
         "level_10":"💎 Ветеран BOOSTORA", "level_20":"👑 Легенда BOOSTORA",
         "level_30":"🏆 Мастер BOOSTORA", "streak_7":"📅 Неделя активности",
         "vip_member":"👑 Участник BOOSTORA VIP", "vip_90_days":"💎 VIP на 90 дней",
+        "referral_5":"🤝 5 активных друзей", "referral_10":"🚀 10 активных друзей",
     }
     async with db_connect() as db:
         rows=await (await db.execute("SELECT achievement,awarded_at FROM user_achievements WHERE user_id=? ORDER BY awarded_at",(user_id,))).fetchall()
