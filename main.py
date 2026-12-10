@@ -204,7 +204,7 @@ class SecurityMiddleware(BaseMiddleware):
         elif isinstance(event, CallbackQuery):
             # Help and privacy pages must remain reachable even before consent,
             # so users can ask questions about the policy itself.
-            allowed_callbacks = {"terms_show", "privacy_show", "consent_accept", "consent_decline", "consent_back", "privacy_request", "help", "help_telegram", "help_email", "help_cancel"}
+            allowed_callbacks = {"terms_show", "privacy_show", "consent_accept", "consent_decline", "consent_back", "privacy_request", "help", "help_telegram", "help_email", "help_cancel", "help_reply"}
             if event.data not in allowed_callbacks:
                 async with db_connect() as db:
                     consent = await (await db.execute(
