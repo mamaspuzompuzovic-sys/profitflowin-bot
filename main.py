@@ -145,6 +145,10 @@ async def init_db():
             proof TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
             UNIQUE(task_id, worker_id)
         )""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS task_drafts (
+            user_id INTEGER PRIMARY KEY, kind TEXT, link TEXT, reward INTEGER,
+            quantity INTEGER, stage TEXT NOT NULL, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )""")
         await db.execute("""CREATE TABLE IF NOT EXISTS payments (
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
             charge_id TEXT NOT NULL UNIQUE, stars INTEGER NOT NULL,
@@ -596,14 +600,273 @@ async def refunded_payment_handler(message: Message, bot: Bot):
 
 @dp.callback_query(F.data == "create_help")
 async def create_help_handler(callback: CallbackQuery):
+    if await is_banned(callback.from_user.id):
+        await callback.answer("Доступ ограничен.", show_alert=True)
+        return
+    async with db_connect() as db:
+        await db.execute("""INSERT INTO task_drafts(user_id,stage) VALUES(?, 'type')
+            ON CONFLICT(user_id) DO UPDATE SET kind=NULL,link=NULL,reward=NULL,quantity=NULL,
+            stage='type',updated_at=CURRENT_TIMESTAMP""", (callback.from_user.id,))
+        await db.commit()
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👍 Реакция", callback_data="tw_kind_reaction")],
+        [InlineKeyboardButton(text="➕ Подписка", callback_data="tw_kind_subscription")],
+        [InlineKeyboardButton(text="✖️ Отмена", callback_data="tw_cancel")]])
     await safe_edit(callback.message,
-        "➕ <b>СОЗДАНИЕ ЗАДАНИЯ</b>\n\n"
-        "Отправь команду:\n"
-        "<code>/task reaction https://t.me/channel 750 10</code>\n\n"
-        "Или подписка:\n"
-        "<code>/task subscription https://t.me/channel 900 10</code>\n\n"
-        "Параметры: тип, ссылка, награда за действие, количество. "
-        "Комиссия платформы — 10%.", back_keyboard())
+        "➕ <b>СОЗДАНИЕ ЗАДАНИЯ · ШАГ 1/5</b>\n\n"
+        "Выбери действие исполнителя:\n"
+        "👍 Реакция — поставить реакцию на публикацию.\n"
+        "➕ Подписка — подписаться на канал.", kb)
+    await callback.answer()
+
+
+async def get_task_draft(user_id):
+    async with db_connect() as db:
+        return await (await db.execute("SELECT * FROM task_drafts WHERE user_id=?", (user_id,))).fetchone()
+
+
+async def show_task_reward_picker(message, kind):
+    minimum = MIN_REWARD[kind]
+    values = sorted(set([minimum, minimum * 2, minimum * 5, minimum * 10]))
+    rows = [[InlineKeyboardButton(text=f"{v:,} BOOST", callback_data=f"tw_reward_{v}")
+             for v in values[i:i+2]] for i in range(0, len(values), 2)]
+    rows += [[InlineKeyboardButton(text="✏️ Другая сумма", callback_data="tw_reward_custom")],
+             [InlineKeyboardButton(text="✖️ Отмена", callback_data="tw_cancel")]]
+    await message.answer(
+        "💎 <b>ШАГ 3/5 · НАГРАДА</b>\n\n"
+        f"Минимум: {minimum:,} BOOST. Выбери награду за одного исполнителя.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
+
+
+async def show_task_quantity_picker(message, reward):
+    values = [1, 5, 10, 25, 50, 100]
+    rows = [[InlineKeyboardButton(text=str(v), callback_data=f"tw_quantity_{v}")
+             for v in values[i:i+3]] for i in range(0, len(values), 3)]
+    rows += [[InlineKeyboardButton(text="✏️ Другое количество", callback_data="tw_quantity_custom")],
+             [InlineKeyboardButton(text="✖️ Отмена", callback_data="tw_cancel")]]
+    await message.answer(
+        "👥 <b>ШАГ 4/5 · КОЛИЧЕСТВО</b>\n\n"
+        f"Награда за одного: {reward:,} BOOST. Сколько выполнений нужно?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
+
+
+async def show_task_confirmation(message, user_id):
+    draft = await get_task_draft(user_id)
+    if not draft or not draft["kind"] or not draft["link"] or not draft["reward"] or not draft["quantity"]:
+        await message.answer("Черновик неполный. Начни создание задания заново.")
+        return
+    budget = draft["reward"] * draft["quantity"]
+    fee = math.ceil(budget * COMMISSION)
+    total = budget + fee
+    user = await get_user(user_id)
+    balance = user["balance"] if user else 0
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Подтвердить и создать", callback_data="tw_confirm")],
+        [InlineKeyboardButton(text="✏️ Изменить награду", callback_data="tw_edit_reward"),
+         InlineKeyboardButton(text="👥 Изменить количество", callback_data="tw_edit_quantity")],
+        [InlineKeyboardButton(text="✖️ Отмена", callback_data="tw_cancel")]])
+    await message.answer(
+        "🧾 <b>ШАГ 5/5 · ПРОВЕРКА</b>\n\n"
+        f"Тип: {'Реакция' if draft['kind']=='reaction' else 'Подписка'}\n"
+        f"Ссылка: {html.escape(draft['link'])}\n"
+        f"Награда: {draft['reward']:,} BOOST × {draft['quantity']}\n\n"
+        f"Бюджет: {budget:,} BOOST\nКомиссия 10%: {fee:,} BOOST\n"
+        f"<b>Всего: {total:,} BOOST</b>\nБаланс: {balance:,} BOOST\n"
+        f"{'✅ Баланса достаточно.' if balance >= total else '⚠️ Не хватает ' + format(total-balance, ',') + ' BOOST.'}",
+        reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("tw_kind_"))
+async def task_wizard_kind(callback: CallbackQuery):
+    kind = callback.data.removeprefix("tw_kind_")
+    if kind not in MIN_REWARD:
+        await callback.answer("Неизвестный тип.", show_alert=True)
+        return
+    async with db_connect() as db:
+        await db.execute("UPDATE task_drafts SET kind=?,stage='link' WHERE user_id=?",
+                         (kind, callback.from_user.id))
+        await db.commit()
+    await safe_edit(callback.message,
+        "🔗 <b>ШАГ 2/5 · ССЫЛКА</b>\n\n"
+        "Отправь ссылку на публикацию или канал (https://t.me/...).",
+        InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="✖️ Отмена", callback_data="tw_cancel")]]))
+    await callback.answer()
+
+
+@dp.message(F.text)
+async def task_wizard_text_input(message: Message):
+    if not message.from_user or (message.text or "").startswith("/"):
+        return
+    draft = await get_task_draft(message.from_user.id)
+    if not draft:
+        return
+    stage = draft["stage"]
+    if stage == "link":
+        link = message.text.strip()
+        if not re.fullmatch(r"https?://\S+", link) or len(link) > 500:
+            await message.answer("Отправь корректную ссылку, начинающуюся с http:// или https://.")
+            return
+        async with db_connect() as db:
+            await db.execute("UPDATE task_drafts SET link=?,stage='reward' WHERE user_id=?",
+                             (link, message.from_user.id))
+            await db.commit()
+        await show_task_reward_picker(message, draft["kind"])
+    elif stage == "reward_custom":
+        raw = message.text.strip().replace(" ", "").replace(",", "")
+        if not raw.isdigit() or not MIN_REWARD[draft["kind"]] <= int(raw) <= 10_000_000:
+            await message.answer(f"Введи сумму от {MIN_REWARD[draft['kind']]:,} до 10 000 000 BOOST.")
+            return
+        async with db_connect() as db:
+            await db.execute("UPDATE task_drafts SET reward=?,stage='quantity' WHERE user_id=?",
+                             (int(raw), message.from_user.id))
+            await db.commit()
+        await show_task_quantity_picker(message, int(raw))
+    elif stage == "quantity_custom":
+        raw = message.text.strip()
+        if not raw.isdigit() or not 1 <= int(raw) <= MAX_TASK_QUANTITY:
+            await message.answer(f"Введи количество от 1 до {MAX_TASK_QUANTITY}.")
+            return
+        async with db_connect() as db:
+            await db.execute("UPDATE task_drafts SET quantity=?,stage='confirm' WHERE user_id=?",
+                             (int(raw), message.from_user.id))
+            await db.commit()
+        await show_task_confirmation(message, message.from_user.id)
+
+
+@dp.callback_query(F.data.startswith("tw_reward_"))
+async def task_wizard_reward(callback: CallbackQuery):
+    draft = await get_task_draft(callback.from_user.id)
+    if not draft or draft["stage"] != "reward":
+        await callback.answer("Этот шаг уже закрыт.", show_alert=True)
+        return
+    value = callback.data.removeprefix("tw_reward_")
+    if value == "custom":
+        async with db_connect() as db:
+            await db.execute("UPDATE task_drafts SET stage='reward_custom' WHERE user_id=?",
+                             (callback.from_user.id,))
+            await db.commit()
+        await callback.message.answer(f"Введи награду от {MIN_REWARD[draft['kind']]:,} BOOST.")
+        await callback.answer()
+        return
+    reward = int(value)
+    if not MIN_REWARD[draft["kind"]] <= reward <= 10_000_000:
+        await callback.answer("Недопустимая сумма.", show_alert=True)
+        return
+    async with db_connect() as db:
+        await db.execute("UPDATE task_drafts SET reward=?,stage='quantity' WHERE user_id=?",
+                         (reward, callback.from_user.id))
+        await db.commit()
+    await show_task_quantity_picker(callback.message, reward)
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("tw_quantity_"))
+async def task_wizard_quantity(callback: CallbackQuery):
+    draft = await get_task_draft(callback.from_user.id)
+    if not draft or draft["stage"] != "quantity":
+        await callback.answer("Этот шаг уже закрыт.", show_alert=True)
+        return
+    value = callback.data.removeprefix("tw_quantity_")
+    if value == "custom":
+        async with db_connect() as db:
+            await db.execute("UPDATE task_drafts SET stage='quantity_custom' WHERE user_id=?",
+                             (callback.from_user.id,))
+            await db.commit()
+        await callback.message.answer(f"Введи количество от 1 до {MAX_TASK_QUANTITY}.")
+        await callback.answer()
+        return
+    quantity = int(value)
+    if not 1 <= quantity <= MAX_TASK_QUANTITY:
+        await callback.answer("Недопустимое количество.", show_alert=True)
+        return
+    async with db_connect() as db:
+        await db.execute("UPDATE task_drafts SET quantity=?,stage='confirm' WHERE user_id=?",
+                         (quantity, callback.from_user.id))
+        await db.commit()
+    await show_task_confirmation(callback.message, callback.from_user.id)
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "tw_edit_reward")
+async def task_wizard_edit_reward(callback: CallbackQuery):
+    draft = await get_task_draft(callback.from_user.id)
+    if not draft:
+        await callback.answer("Черновик не найден.", show_alert=True)
+        return
+    async with db_connect() as db:
+        await db.execute("UPDATE task_drafts SET stage='reward' WHERE user_id=?", (callback.from_user.id,))
+        await db.commit()
+    await show_task_reward_picker(callback.message, draft["kind"])
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "tw_edit_quantity")
+async def task_wizard_edit_quantity(callback: CallbackQuery):
+    draft = await get_task_draft(callback.from_user.id)
+    if not draft or not draft["reward"]:
+        await callback.answer("Черновик не найден.", show_alert=True)
+        return
+    async with db_connect() as db:
+        await db.execute("UPDATE task_drafts SET stage='quantity' WHERE user_id=?", (callback.from_user.id,))
+        await db.commit()
+    await show_task_quantity_picker(callback.message, draft["reward"])
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "tw_confirm")
+async def task_wizard_confirm(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    draft = await get_task_draft(user_id)
+    if not draft or draft["stage"] != "confirm":
+        await callback.answer("Черновик устарел. Начни заново.", show_alert=True)
+        return
+    if await is_banned(user_id):
+        await callback.answer("Доступ ограничен.", show_alert=True)
+        return
+    budget = draft["reward"] * draft["quantity"]
+    fee = math.ceil(budget * COMMISSION)
+    total = budget + fee
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        user = await (await db.execute("SELECT balance FROM users WHERE user_id=?", (user_id,))).fetchone()
+        count = await (await db.execute(
+            "SELECT COUNT(*) AS n FROM tasks WHERE owner_id=? AND status='active'", (user_id,))).fetchone()
+        if not user or user["balance"] < total:
+            await db.rollback()
+            await callback.answer("Недостаточно BOOST. Пополни баланс.", show_alert=True)
+            await show_task_confirmation(callback.message, user_id)
+            return
+        if count["n"] >= MAX_TASKS_PER_USER:
+            await db.rollback()
+            await callback.answer(f"Лимит: {MAX_TASKS_PER_USER} активных заданий.", show_alert=True)
+            return
+        await db.execute("UPDATE users SET balance=balance-? WHERE user_id=?", (budget, user_id))
+        budget_id = await record_ledger(db, user_id, -budget, "task_budget", "Резерв наград нового задания")
+        await db.execute("UPDATE users SET balance=balance-? WHERE user_id=?", (fee, user_id))
+        fee_id = await record_ledger(db, user_id, -fee, "platform_fee", "Комиссия платформы 10%")
+        cur = await db.execute("""INSERT INTO tasks
+            (owner_id,kind,link,reward,quantity,remaining_budget) VALUES(?,?,?,?,?,?)""",
+            (user_id,draft["kind"],draft["link"],draft["reward"],draft["quantity"],budget))
+        task_id = cur.lastrowid
+        await db.execute("UPDATE boost_ledger SET reference=? WHERE id IN (?,?)",
+                         (f"task:{task_id}", budget_id, fee_id))
+        await db.execute("DELETE FROM task_drafts WHERE user_id=?", (user_id,))
+        await db.commit()
+    await safe_edit(callback.message,
+        f"🎉 <b>ЗАДАНИЕ #{task_id} СОЗДАНО!</b>\n\n"
+        f"Награда: {draft['reward']:,} BOOST × {draft['quantity']}\n"
+        f"Бюджет: {budget:,} BOOST\nКомиссия: {fee:,} BOOST\n"
+        f"Остаток баланса: {user['balance']-total:,} BOOST.", back_keyboard())
+    await callback.answer("Задание опубликовано!")
+
+
+@dp.callback_query(F.data == "tw_cancel")
+async def task_wizard_cancel(callback: CallbackQuery):
+    async with db_connect() as db:
+        await db.execute("DELETE FROM task_drafts WHERE user_id=?", (callback.from_user.id,))
+        await db.commit()
+    await safe_edit(callback.message, "Создание задания отменено.", main_keyboard())
     await callback.answer()
 
 
