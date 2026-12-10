@@ -430,6 +430,11 @@ async def init_db():
             existing_grants_done INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )""")
+        campaign_columns = await (await db.execute("PRAGMA table_info(growth_campaigns)")).fetchall()
+        if "existing_grants_done" not in {row["name"] for row in campaign_columns}:
+            await db.execute(
+                "ALTER TABLE growth_campaigns ADD COLUMN existing_grants_done INTEGER NOT NULL DEFAULT 0"
+            )
         campaign_start = datetime.now(timezone.utc).replace(tzinfo=None)
         campaign_end = campaign_start + timedelta(days=10)
         await db.execute(
@@ -821,12 +826,17 @@ async def register_user(user_id, username=None, first_name=None, referrer=None):
                  AND datetime(u.joined_at)<datetime(c.ends_at)""",
             (user_id,)
         )).fetchone()
+        campaign_granted = await (await db.execute(
+            "SELECT 1 FROM growth_reward_events WHERE event_key=?",
+            (f"new_user_campaign_10d:{user_id}",)
+        )).fetchone()
         await db.commit()
         return {
             "is_new": is_new,
             "referrer": valid_referrer if is_new else None,
             "welcome_reward": 0,
             "campaign_eligible": bool(campaign),
+            "campaign_granted": bool(campaign_granted),
             "inviter_reward": 0,
         }
 
@@ -1087,12 +1097,18 @@ async def start_handler(message: Message):
         f"\n\n🎁 Бонус новичка: <b>+{registration['welcome_reward']:,} BOOST</b> уже на балансе!"
         if registration["welcome_reward"] else ""
     )
-    campaign_note = (
-        "\n\n🚀 <b>АКЦИЯ «СТАРТОВЫЙ BOOST»</b>\n"
-        "Каждый новый участник получает <b>10 000 BOOST</b> на развитие своего Telegram-проекта. "
-        "Бонус будет начислен после принятия правил. Акция действует 10 дней."
-        if registration.get("campaign_eligible") else ""
-    )
+    campaign_note = ""
+    if registration.get("campaign_granted"):
+        campaign_note = (
+            "\n\n🎉 <b>Тебе начислено +10 000 BOOST по акции «СТАРТОВЫЙ BOOST»!</b>\n"
+            "Используй бонус, чтобы запустить свои первые задания и продвигать проект."
+        )
+    elif registration.get("campaign_eligible"):
+        campaign_note = (
+            "\n\n🚀 <b>АКЦИЯ «СТАРТОВЫЙ BOOST»</b>\n"
+            "Каждый новый участник получает <b>10 000 BOOST</b> на развитие своего Telegram-проекта. "
+            "Бонус будет начислен после принятия правил. Акция действует 10 дней."
+        )
     if await is_banned(message.from_user.id):
         await message.answer("⛔ Доступ к BOOSTORA ограничен.")
         return
