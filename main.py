@@ -57,6 +57,12 @@ class SecurityMiddleware(BaseMiddleware):
         if user is None:
             return await handler(event, data)
 
+        # Never drop a Telegram-confirmed payment because of throttling or a
+        # user ban applied after the invoice was issued. We must account for
+        # money already collected by Telegram even when account access is blocked.
+        if isinstance(event, Message) and event.successful_payment is not None:
+            return await handler(event, data)
+
         if is_admin(user.id):
             return await handler(event, data)
 
