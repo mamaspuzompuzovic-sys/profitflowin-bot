@@ -1,174 +1,110 @@
-
 import asyncio
+import html
+import logging
 import math
 import os
 import re
+import shutil
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from pathlib import Path
 
 import aiosqlite
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
-    Message,
-    CallbackQuery,
-    InlineKeyboardMarkup,
-    InlineKeyboardButton,
-    LabeledPrice,
-    PreCheckoutQuery,
+    Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
+    LabeledPrice, PreCheckoutQuery,
 )
 
-# =========================================================
-# BOOSTORA — configuration
-# =========================================================
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("boostora")
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
 DB_PATH = os.getenv("DB_PATH", "boostora.sqlite3")
-
 APP_NAME = "BOOSTORA"
 CURRENCY = "BOOST"
 COMMISSION = 0.10
-
-# Telegram Stars -> internal BOOST
-STAR_PACKAGES = {
-    50: 90_000,
-    2499: 4_500_000,
-}
-
-MIN_REWARD = {
-    "reaction": 750,
-    "subscription": 900,
-}
+REFERRAL_RATE = 0.05
+STAR_PACKAGES = {50: 90_000, 2499: 4_500_000}
+MIN_REWARD = {"reaction": 750, "subscription": 900}
+MAX_TASKS_PER_USER = 20
+MAX_TASK_QUANTITY = 1000
 
 dp = Dispatcher()
 
 
-# =========================================================
-# Database
-# =========================================================
-
 @asynccontextmanager
 async def db_connect():
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=30) as db:
         db.row_factory = aiosqlite.Row
+        await db.execute("PRAGMA foreign_keys=ON")
+        await db.execute("PRAGMA busy_timeout=30000")
         yield db
 
 
 async def init_db():
+    # One-time migration from the old working-directory database to Railway Volume.
+    target = Path(DB_PATH)
+    if target.parent != Path("."):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        old = Path("boostora.sqlite3")
+        if not target.exists() and old.exists() and old.resolve() != target.resolve():
+            shutil.copy2(old, target)
+
     async with db_connect() as db:
         await db.execute("PRAGMA journal_mode=WAL")
-
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                username TEXT,
-                first_name TEXT,
-                balance INTEGER NOT NULL DEFAULT 0,
-                referrer INTEGER,
-                warnings INTEGER NOT NULL DEFAULT 0,
-                banned INTEGER NOT NULL DEFAULT 0,
-                joined_at TEXT DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS tasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                owner_id INTEGER NOT NULL,
-                kind TEXT NOT NULL,
-                link TEXT NOT NULL,
-                reward INTEGER NOT NULL,
-                quantity INTEGER NOT NULL,
-                completed INTEGER NOT NULL DEFAULT 0,
-                remaining_budget INTEGER NOT NULL,
-                status TEXT NOT NULL DEFAULT 'active',
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS claims (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_id INTEGER NOT NULL,
-                worker_id INTEGER NOT NULL,
-                status TEXT NOT NULL DEFAULT 'claimed',
-                proof TEXT,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE(task_id, worker_id)
-            )
-        """)
-
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS payments (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                charge_id TEXT NOT NULL UNIQUE,
-                stars INTEGER NOT NULL,
-                boost INTEGER NOT NULL,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-
-        await db.commit()
-
-
-async def register_user(user_id, username=None, first_name=None, referrer=None):
-    async with db_connect() as db:
-        await db.execute("""
-            INSERT OR IGNORE INTO users
-            (user_id, username, first_name, referrer)
-            VALUES (?, ?, ?, ?)
-        """, (user_id, username, first_name, referrer))
-        await db.execute("""
-            UPDATE users
-            SET username=?, first_name=?
-            WHERE user_id=?
-        """, (username, first_name, user_id))
+        await db.execute("""CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT,
+            balance INTEGER NOT NULL DEFAULT 0, referrer INTEGER,
+            warnings INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0,
+            joined_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL,
+            kind TEXT NOT NULL, link TEXT NOT NULL, reward INTEGER NOT NULL,
+            quantity INTEGER NOT NULL, completed INTEGER NOT NULL DEFAULT 0,
+            remaining_budget INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS claims (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL,
+            worker_id INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'claimed',
+            proof TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(task_id, worker_id)
+        )""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS payments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+            charge_id TEXT NOT NULL UNIQUE, stars INTEGER NOT NULL,
+            boost INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )""")
+        # Safe additive migrations for databases created by earlier versions.
+        columns = await (await db.execute("PRAGMA table_info(claims)")).fetchall()
+        names = {row["name"] for row in columns}
+        if "reviewed_at" not in names:
+            await db.execute("ALTER TABLE claims ADD COLUMN reviewed_at TEXT")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, id)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(task_id, status)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_id)")
         await db.commit()
 
 
 async def get_user(user_id):
     async with db_connect() as db:
-        cursor = await db.execute(
+        return await (await db.execute(
             "SELECT * FROM users WHERE user_id=?", (user_id,)
-        )
-        return await cursor.fetchone()
+        )).fetchone()
 
 
-def main_keyboard():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text="👤 Профиль",
-                callback_data="profile"
-            ),
-            InlineKeyboardButton(
-                text="💎 Пополнить",
-                callback_data="topup"
-            ),
-        ],
-        [
-            InlineKeyboardButton(
-                text="📋 Задания",
-                callback_data="tasks"
-            ),
-            InlineKeyboardButton(
-                text="➕ Создать задание",
-                callback_data="create_help"
-            ),
-        ],
-        [
-            InlineKeyboardButton(
-                text="🔗 Реферальная ссылка",
-                callback_data="ref"
-            ),
-            InlineKeyboardButton(
-                text="ℹ️ Помощь",
-                callback_data="help"
-            ),
-        ],
-    ])
+async def register_user(user_id, username=None, first_name=None, referrer=None):
+    async with db_connect() as db:
+        await db.execute("""INSERT OR IGNORE INTO users
+            (user_id, username, first_name, referrer) VALUES (?, ?, ?, ?)""",
+            (user_id, username, first_name, referrer))
+        await db.execute("UPDATE users SET username=?, first_name=? WHERE user_id=?",
+                         (username, first_name, user_id))
+        await db.commit()
 
 
 async def is_banned(user_id):
@@ -176,574 +112,576 @@ async def is_banned(user_id):
     return not user or bool(user["banned"])
 
 
-# =========================================================
-# Start and profile
-# =========================================================
+async def safe_edit(message, text, reply_markup=None):
+    try:
+        await message.edit_text(text, reply_markup=reply_markup, parse_mode="HTML")
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
+def main_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👤 Профиль", callback_data="profile"),
+         InlineKeyboardButton(text="💎 Пополнить", callback_data="topup")],
+        [InlineKeyboardButton(text="📋 Задания", callback_data="tasks"),
+         InlineKeyboardButton(text="➕ Создать задание", callback_data="create_help")],
+        [InlineKeyboardButton(text="🔗 Рефералы", callback_data="ref"),
+         InlineKeyboardButton(text="ℹ️ Помощь", callback_data="help")],
+    ])
+
+
+def back_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="home")]
+    ])
+
+
+def is_admin(user_id):
+    return ADMIN_ID > 0 and user_id == ADMIN_ID
+
 
 @dp.message(CommandStart())
 async def start_handler(message: Message):
     referrer = None
     args = (message.text or "").split(maxsplit=1)
-
     if len(args) > 1:
         payload = args[1].strip()
         if payload.startswith("ref_") and payload[4:].isdigit():
             candidate = int(payload[4:])
             if candidate != message.from_user.id:
                 referrer = candidate
-
-    await register_user(
-        message.from_user.id,
-        message.from_user.username,
-        message.from_user.first_name,
-        referrer
-    )
-
+    await register_user(message.from_user.id, message.from_user.username,
+                        message.from_user.first_name, referrer)
     if await is_banned(message.from_user.id):
         await message.answer("⛔ Доступ к BOOSTORA ограничен.")
         return
-
     await message.answer(
-        "✨ <b>BOOSTORA</b>\n"
-        "Платформа заданий и вознаграждений.\n\n"
-        "Выполняй задания, получай BOOST или создавай "
-        "собственные задания.\n\n"
-        "Выбери нужный раздел:",
-        reply_markup=main_keyboard(),
-        parse_mode="HTML"
-    )
+        "✨ <b>BOOSTORA</b>\nПлатформа заданий и вознаграждений.\n\n"
+        "Выполняй задания, получай BOOST или создавай собственные.\n"
+        "BOOST — внутренняя валюта, не реальные деньги.",
+        reply_markup=main_keyboard(), parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "home")
+async def home_handler(callback: CallbackQuery):
+    await safe_edit(callback.message, "✨ <b>BOOSTORA</b>\nВыбери раздел:", main_keyboard())
+    await callback.answer()
 
 
 @dp.callback_query(F.data == "profile")
 async def profile_handler(callback: CallbackQuery):
     user = await get_user(callback.from_user.id)
-
     if not user:
         await callback.answer("Сначала нажми /start", show_alert=True)
         return
-
-    await callback.message.edit_text(
+    await safe_edit(callback.message,
         "👤 <b>ТВОЙ ПРОФИЛЬ</b>\n\n"
         f"🆔 ID: <code>{user['user_id']}</code>\n"
         f"💎 Баланс: <b>{user['balance']:,} BOOST</b>\n"
-        f"⚠️ Предупреждения: {user['warnings']}\n\n"
-        "Добро пожаловать в BOOSTORA!",
-        reply_markup=main_keyboard(),
-        parse_mode="HTML"
-    )
+        f"⚠️ Предупреждения: {user['warnings']}\n"
+        f"📅 В системе: {html.escape(str(user['joined_at']))}",
+        main_keyboard())
     await callback.answer()
 
 
-# =========================================================
-# Stars payments
-# =========================================================
-
 @dp.callback_query(F.data == "topup")
 async def topup_handler(callback: CallbackQuery):
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text="50 ⭐ — 90 000 BOOST",
-                callback_data="buy_50"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="2499 ⭐ — 4 500 000 BOOST",
-                callback_data="buy_2499"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="⬅️ Назад",
-                callback_data="profile"
-            )
-        ],
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="50 ⭐ — 90 000 BOOST", callback_data="buy_50")],
+        [InlineKeyboardButton(text="2499 ⭐ — 4 500 000 BOOST", callback_data="buy_2499")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="home")],
     ])
-
-    await callback.message.edit_text(
-        "💎 <b>ПОПОЛНЕНИЕ BOOST</b>\n\n"
-        "Выбери пакет Telegram Stars.\n"
-        "BOOST — внутренняя валюта платформы, "
-        "не являющаяся денежным балансом.",
-        reply_markup=keyboard,
-        parse_mode="HTML"
-    )
+    await safe_edit(callback.message,
+        "💎 <b>ПОПОЛНЕНИЕ BOOST</b>\n\nВыбери пакет Telegram Stars. "
+        "Платёж получает бот, а BOOST начисляется на внутренний баланс покупателя. "
+        "Вывод BOOST пользователями не предусмотрен.", kb)
     await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("buy_"))
 async def buy_handler(callback: CallbackQuery, bot: Bot):
-    stars = int(callback.data.split("_")[1])
-
+    try:
+        stars = int(callback.data.split("_", 1)[1])
+    except (ValueError, IndexError):
+        await callback.answer("Некорректный пакет.", show_alert=True)
+        return
     if stars not in STAR_PACKAGES:
         await callback.answer("Неизвестный пакет.", show_alert=True)
         return
-
     await bot.send_invoice(
-        chat_id=callback.from_user.id,
-        title="BOOSTORA — пополнение",
+        chat_id=callback.from_user.id, title="BOOSTORA — пополнение",
         description=f"{STAR_PACKAGES[stars]:,} BOOST",
-        payload=f"boostora_topup_{stars}",
-        currency="XTR",
-        prices=[
-            LabeledPrice(
-                label=f"{STAR_PACKAGES[stars]:,} BOOST",
-                amount=stars
-            )
-        ],
-    )
+        payload=f"boostora_topup_{stars}", currency="XTR",
+        prices=[LabeledPrice(label=f"{STAR_PACKAGES[stars]:,} BOOST", amount=stars)])
     await callback.answer()
 
 
 @dp.pre_checkout_query()
 async def pre_checkout_handler(query: PreCheckoutQuery):
     parts = query.invoice_payload.split("_")
-
-    if len(parts) != 3 or parts[0] != "boostora" or parts[1] != "topup":
-        await query.answer(
-            ok=False,
-            error_message="Некорректный платёж."
-        )
-        return
-
+    valid = (len(parts) == 3 and parts[:2] == ["boostora", "topup"])
     try:
-        stars = int(parts[2])
+        stars = int(parts[2]) if valid else 0
     except ValueError:
-        await query.answer(ok=False, error_message="Ошибка пакета.")
+        stars = 0
+    if stars not in STAR_PACKAGES or query.total_amount != stars or query.currency != "XTR":
+        await query.answer(ok=False, error_message="Платёж не прошёл проверку.")
         return
-
-    if stars not in STAR_PACKAGES or query.total_amount != stars:
-        await query.answer(
-            ok=False,
-            error_message="Сумма платежа не совпадает."
-        )
-        return
-
     await query.answer(ok=True)
 
 
 @dp.message(F.successful_payment)
-async def successful_payment_handler(message: Message):
+async def successful_payment_handler(message: Message, bot: Bot):
     payment = message.successful_payment
     stars = payment.total_amount
     boost = STAR_PACKAGES.get(stars)
-
     if not boost or payment.currency != "XTR":
-        await message.answer("⚠️ Не удалось распознать платёж.")
+        await message.answer("⚠️ Не удалось распознать платёж. Обратись в поддержку.")
         return
-
-    charge_id = payment.telegram_payment_charge_id
-
+    await register_user(message.from_user.id, message.from_user.username,
+                        message.from_user.first_name)
     async with db_connect() as db:
         await db.execute("BEGIN IMMEDIATE")
-
-        cursor = await db.execute(
+        exists = await (await db.execute(
             "SELECT id FROM payments WHERE charge_id=?",
-            (charge_id,)
-        )
-        existing = await cursor.fetchone()
-
-        if existing:
+            (payment.telegram_payment_charge_id,))).fetchone()
+        if exists:
             await db.rollback()
-            await message.answer("Этот платёж уже был обработан.")
+            await message.answer("Этот платёж уже обработан.")
             return
-
-        await db.execute("""
-            INSERT INTO payments (user_id, charge_id, stars, boost)
-            VALUES (?, ?, ?, ?)
-        """, (message.from_user.id, charge_id, stars, boost))
-
-        await db.execute("""
-            UPDATE users SET balance=balance+?
-            WHERE user_id=?
-        """, (boost, message.from_user.id))
-
+        user = await (await db.execute(
+            "SELECT referrer FROM users WHERE user_id=?", (message.from_user.id,))).fetchone()
+        await db.execute("""INSERT INTO payments(user_id, charge_id, stars, boost)
+            VALUES (?, ?, ?, ?)""",
+            (message.from_user.id, payment.telegram_payment_charge_id, stars, boost))
+        await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?",
+                         (boost, message.from_user.id))
+        referrer = user["referrer"] if user else None
+        referral_bonus = int(boost * REFERRAL_RATE) if referrer else 0
+        if referral_bonus:
+            await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?",
+                             (referral_bonus, referrer))
         await db.commit()
-
     await message.answer(
-        "✅ <b>ПЛАТЁЖ УСПЕШЕН</b>\n\n"
-        f"Начислено: <b>{boost:,} BOOST</b>",
-        parse_mode="HTML",
-        reply_markup=main_keyboard()
-    )
+        f"✅ <b>ПЛАТЁЖ УСПЕШЕН</b>\nНачислено: <b>{boost:,} BOOST</b>",
+        parse_mode="HTML", reply_markup=main_keyboard())
+    if referral_bonus:
+        try:
+            await bot.send_message(referrer,
+                f"🎉 Реферальный бонус: <b>{referral_bonus:,} BOOST</b>",
+                parse_mode="HTML")
+        except Exception:
+            pass
+    if ADMIN_ID:
+        try:
+            await bot.send_message(ADMIN_ID,
+                f"💳 Поступил платёж: {stars} ⭐ от пользователя {message.from_user.id}.")
+        except Exception:
+            pass
 
 
-# =========================================================
-# Tasks
-# =========================================================
+@dp.callback_query(F.data == "create_help")
+async def create_help_handler(callback: CallbackQuery):
+    await safe_edit(callback.message,
+        "➕ <b>СОЗДАНИЕ ЗАДАНИЯ</b>\n\n"
+        "Отправь команду:\n"
+        "<code>/task reaction https://t.me/channel 750 10</code>\n\n"
+        "Или подписка:\n"
+        "<code>/task subscription https://t.me/channel 900 10</code>\n\n"
+        "Параметры: тип, ссылка, награда за действие, количество. "
+        "Комиссия платформы — 10%.", back_keyboard())
+    await callback.answer()
+
 
 @dp.message(Command("task"))
 async def create_task_handler(message: Message):
     if await is_banned(message.from_user.id):
         await message.answer("⛔ Доступ ограничен.")
         return
-
     parts = (message.text or "").split()
-
     if len(parts) != 5:
-        await message.answer(
-            "➕ <b>Создание задания</b>\n\n"
-            "Формат:\n"
-            "<code>/task reaction https://t.me/channel 750 10</code>\n\n"
-            "Или подписка:\n"
-            "<code>/task subscription https://t.me/channel 900 10</code>\n\n"
-            "Параметры: тип, ссылка, награда за действие, количество.",
-            parse_mode="HTML"
-        )
+        await message.answer("Формат: /task reaction https://t.me/channel 750 10")
         return
-
     _, kind, link, reward_text, quantity_text = parts
-
     if kind not in MIN_REWARD:
-        await message.answer("Тип: reaction или subscription.")
+        await message.answer("Тип задания: reaction или subscription.")
         return
-
-    if not link.startswith(("https://", "http://")):
-        await message.answer("Укажи корректную ссылку, начинающуюся с https://")
+    if not re.fullmatch(r"https?://\S+", link) or len(link) > 500:
+        await message.answer("Укажи корректную ссылку http:// или https://.")
         return
-
-    if not re.match(r"^\d+$", reward_text) or not re.match(r"^\d+$", quantity_text):
-        await message.answer("Награда и количество должны быть числами.")
+    if not reward_text.isdigit() or not quantity_text.isdigit():
+        await message.answer("Награда и количество должны быть целыми числами.")
         return
-
-    reward = int(reward_text)
-    quantity = int(quantity_text)
-
-    if reward < MIN_REWARD[kind]:
-        await message.answer(
-            f"Минимальная награда для этого типа: "
-            f"{MIN_REWARD[kind]} BOOST."
-        )
+    reward, quantity = int(reward_text), int(quantity_text)
+    if reward < MIN_REWARD[kind] or reward > 10_000_000:
+        await message.answer(f"Награда: от {MIN_REWARD[kind]} до 10 000 000 BOOST.")
         return
-
-    if quantity < 1 or quantity > 1000:
-        await message.answer("Количество должно быть от 1 до 1000.")
+    if not 1 <= quantity <= MAX_TASK_QUANTITY:
+        await message.answer(f"Количество: от 1 до {MAX_TASK_QUANTITY}.")
         return
-
     budget = reward * quantity
     fee = math.ceil(budget * COMMISSION)
     total = budget + fee
-
     async with db_connect() as db:
         await db.execute("BEGIN IMMEDIATE")
-
-        cursor = await db.execute(
-            "SELECT balance FROM users WHERE user_id=?",
-            (message.from_user.id,)
-        )
-        user = await cursor.fetchone()
-
+        user = await (await db.execute(
+            "SELECT balance FROM users WHERE user_id=?", (message.from_user.id,))).fetchone()
+        count = await (await db.execute(
+            "SELECT COUNT(*) AS n FROM tasks WHERE owner_id=? AND status='active'",
+            (message.from_user.id,))).fetchone()
         if not user or user["balance"] < total:
             await db.rollback()
             await message.answer(
-                "Недостаточно BOOST.\n\n"
-                f"Награды: {budget:,} BOOST\n"
-                f"Комиссия 10%: {fee:,} BOOST\n"
-                f"Всего нужно: {total:,} BOOST"
-            )
+                f"Недостаточно BOOST. Нужно {total:,} (награды {budget:,} + комиссия {fee:,}).")
             return
-
-        await db.execute(
-            "UPDATE users SET balance=balance-? WHERE user_id=?",
-            (total, message.from_user.id)
-        )
-
-        cursor = await db.execute("""
-            INSERT INTO tasks
+        if count["n"] >= MAX_TASKS_PER_USER:
+            await db.rollback()
+            await message.answer(f"Одновременно можно иметь не более {MAX_TASKS_PER_USER} активных заданий.")
+            return
+        await db.execute("UPDATE users SET balance=balance-? WHERE user_id=?",
+                         (total, message.from_user.id))
+        cur = await db.execute("""INSERT INTO tasks
             (owner_id, kind, link, reward, quantity, remaining_budget)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (
-            message.from_user.id,
-            kind,
-            link,
-            reward,
-            quantity,
-            budget
-        ))
-
-        task_id = cursor.lastrowid
+            VALUES (?, ?, ?, ?, ?, ?)""",
+            (message.from_user.id, kind, link, reward, quantity, budget))
+        task_id = cur.lastrowid
         await db.commit()
-
     await message.answer(
-        "✅ <b>ЗАДАНИЕ СОЗДАНО</b>\n\n"
-        f"Номер: #{task_id}\n"
-        f"Тип: {kind}\n"
-        f"Награда: {reward:,} BOOST\n"
-        f"Количество: {quantity}\n"
-        f"Комиссия: {fee:,} BOOST\n\n"
-        "Средства за награды зарезервированы.",
-        parse_mode="HTML"
-    )
+        f"✅ <b>ЗАДАНИЕ #{task_id} СОЗДАНО</b>\nНаграда: {reward:,} BOOST\n"
+        f"Количество: {quantity}\nКомиссия: {fee:,} BOOST.\nСредства зарезервированы.",
+        parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "tasks")
 async def tasks_handler(callback: CallbackQuery):
     async with db_connect() as db:
-        cursor = await db.execute("""
-            SELECT * FROM tasks
-            WHERE status='active' AND completed < quantity
-            ORDER BY id DESC LIMIT 10
-        """)
-        tasks = await cursor.fetchall()
-
+        tasks = await (await db.execute("""SELECT t.*,
+            (SELECT COUNT(*) FROM claims c WHERE c.task_id=t.id AND c.status IN ('claimed','submitted')) AS pending
+            FROM tasks t WHERE t.status='active' AND t.completed<t.quantity
+            ORDER BY t.id DESC LIMIT 10""")).fetchall()
     if not tasks:
-        await callback.message.edit_text(
-            "📋 Сейчас активных заданий нет.",
-            reply_markup=main_keyboard()
-        )
+        await safe_edit(callback.message, "📋 Сейчас активных заданий нет.", main_keyboard())
         await callback.answer()
         return
-
-    for task in tasks:
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(
-                text="Выполнить",
-                callback_data=f"claim_{task['id']}"
-            )
-        ]])
-
-        await callback.message.answer(
-            f"📌 <b>Задание #{task['id']}</b>\n\n"
-            f"Тип: {task['kind']}\n"
-            f"Награда: <b>{task['reward']:,} BOOST</b>\n"
-            f"Осталось: {task['quantity'] - task['completed']}\n"
-            f"Ссылка: {task['link']}",
-            reply_markup=keyboard,
-            parse_mode="HTML"
-        )
-
     await callback.answer()
+    await safe_edit(callback.message, "📋 <b>АКТИВНЫЕ ЗАДАНИЯ</b>\nНиже — последние доступные задания.", back_keyboard())
+    for task in tasks:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Выполнить", callback_data=f"claim_{task['id']}")
+        ]])
+        await callback.message.answer(
+            f"📌 <b>Задание #{task['id']}</b>\nТип: {html.escape(task['kind'])}\n"
+            f"Награда: <b>{task['reward']:,} BOOST</b>\n"
+            f"Свободно: {max(0, task['quantity']-task['completed']-task['pending'])}\n"
+            f"Ссылка: {html.escape(task['link'])}",
+            reply_markup=kb, parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("claim_"))
 async def claim_handler(callback: CallbackQuery):
-    task_id = int(callback.data.split("_")[1])
+    try:
+        task_id = int(callback.data.split("_", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректное задание.", show_alert=True)
+        return
     user_id = callback.from_user.id
-
     if await is_banned(user_id):
         await callback.answer("Доступ ограничен.", show_alert=True)
         return
-
     async with db_connect() as db:
-        cursor = await db.execute(
-            "SELECT * FROM tasks WHERE id=? AND status='active'",
-            (task_id,)
-        )
-        task = await cursor.fetchone()
-
-        if not task:
+        await db.execute("BEGIN IMMEDIATE")
+        task = await (await db.execute(
+            "SELECT * FROM tasks WHERE id=? AND status='active'", (task_id,))).fetchone()
+        if not task or task["owner_id"] == user_id:
+            await db.rollback()
             await callback.answer("Задание недоступно.", show_alert=True)
             return
-
-        if task["owner_id"] == user_id:
-            await callback.answer("Нельзя выполнять своё задание.", show_alert=True)
+        pending = await (await db.execute(
+            "SELECT COUNT(*) AS n FROM claims WHERE task_id=? AND status IN ('claimed','submitted')",
+            (task_id,))).fetchone()
+        if task["completed"] + pending["n"] >= task["quantity"]:
+            await db.rollback()
+            await callback.answer("Свободных мест больше нет.", show_alert=True)
             return
-
-        if task["completed"] >= task["quantity"]:
-            await callback.answer("Все места заняты.", show_alert=True)
-            return
-
         try:
-            await db.execute("""
-                INSERT INTO claims (task_id, worker_id)
-                VALUES (?, ?)
-            """, (task_id, user_id))
-            await db.commit()
+            await db.execute("INSERT INTO claims(task_id, worker_id) VALUES (?, ?)",
+                             (task_id, user_id))
         except aiosqlite.IntegrityError:
-            await callback.answer("Ты уже откликался на это задание.", show_alert=True)
+            await db.rollback()
+            await callback.answer("Ты уже участвовал в этом задании.", show_alert=True)
             return
-
+        await db.commit()
     await callback.message.answer(
-        f"Ты взял задание #{task_id}.\n\n"
-        f"Ссылка: {task['link']}\n\n"
-        f"После выполнения отправь подтверждение:\n"
-        f"<code>/proof {task_id} текст_подтверждения</code>",
-        parse_mode="HTML"
-    )
+        f"Ты взял задание #{task_id}.\nСсылка: {html.escape(task['link'])}\n\n"
+        f"После выполнения отправь:\n<code>/proof {task_id} описание_или_ссылка</code>",
+        parse_mode="HTML")
     await callback.answer("Задание принято!")
 
 
 @dp.message(Command("proof"))
 async def proof_handler(message: Message, bot: Bot):
     parts = (message.text or "").split(maxsplit=2)
-
     if len(parts) < 3 or not parts[1].isdigit():
-        await message.answer(
-            "Формат: /proof ID задания описание или ссылка на доказательство"
-        )
+        await message.answer("Формат: /proof ID описание или ссылка на доказательство")
         return
-
-    task_id = int(parts[1])
-    proof = parts[2][:1000]
-
-    async with db_connect() as db:
-        cursor = await db.execute("""
-            SELECT c.id, t.owner_id, t.reward
-            FROM claims c
-            JOIN tasks t ON t.id=c.task_id
-            WHERE c.task_id=? AND c.worker_id=?
-            AND c.status='claimed' AND t.status='active'
-        """, (task_id, message.from_user.id))
-        claim = await cursor.fetchone()
-
-        if not claim:
-            await message.answer("Активное задание не найдено.")
-            return
-
-        await db.execute("""
-            UPDATE claims SET status='submitted', proof=?
-            WHERE id=?
-        """, (proof, claim["id"]))
-        await db.commit()
-
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(
-            text="✅ Подтвердить и выплатить",
-            callback_data=f"approve_{task_id}_{message.from_user.id}"
-        )
-    ]])
-
-    try:
-        await bot.send_message(
-            claim["owner_id"],
-            f"📩 <b>Новое подтверждение</b>\n\n"
-            f"Задание: #{task_id}\n"
-            f"Исполнитель: <code>{message.from_user.id}</code>\n"
-            f"Доказательство: {proof}",
-            reply_markup=keyboard,
-            parse_mode="HTML"
-        )
-    except Exception:
-        pass
-
-    await message.answer(
-        "📨 Подтверждение отправлено владельцу задания. "
-        "Ожидай проверки."
-    )
-
-
-@dp.callback_query(F.data.startswith("approve_"))
-async def approve_handler(callback: CallbackQuery, bot: Bot):
-    parts = callback.data.split("_")
-
-    if len(parts) != 3:
-        await callback.answer("Ошибка запроса.", show_alert=True)
-        return
-
-    task_id = int(parts[1])
-    worker_id = int(parts[2])
-
+    task_id, proof = int(parts[1]), parts[2][:1000]
     async with db_connect() as db:
         await db.execute("BEGIN IMMEDIATE")
+        claim = await (await db.execute("""SELECT c.id, t.owner_id, t.reward
+            FROM claims c JOIN tasks t ON t.id=c.task_id
+            WHERE c.task_id=? AND c.worker_id=? AND c.status='claimed' AND t.status='active'""",
+            (task_id, message.from_user.id))).fetchone()
+        if not claim:
+            await db.rollback()
+            await message.answer("Активное задание не найдено.")
+            return
+        await db.execute("UPDATE claims SET status='submitted', proof=? WHERE id=?",
+                         (proof, claim["id"]))
+        await db.commit()
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Одобрить", callback_data=f"approve_{task_id}_{message.from_user.id}"),
+        InlineKeyboardButton(text="❌ Отклонить", callback_data=f"reject_{task_id}_{message.from_user.id}")
+    ]])
+    try:
+        await bot.send_message(claim["owner_id"],
+            f"📩 <b>Подтверждение задания #{task_id}</b>\n"
+            f"Исполнитель: <code>{message.from_user.id}</code>\n"
+            f"Доказательство: {html.escape(proof)}",
+            reply_markup=kb, parse_mode="HTML")
+    except TelegramForbiddenError:
+        pass
+    await message.answer("📨 Подтверждение отправлено владельцу задания.")
 
-        cursor = await db.execute(
-            "SELECT * FROM tasks WHERE id=?",
-            (task_id,)
-        )
-        task = await cursor.fetchone()
 
-        cursor = await db.execute("""
-            SELECT * FROM claims
-            WHERE task_id=? AND worker_id=? AND status='submitted'
-        """, (task_id, worker_id))
-        claim = await cursor.fetchone()
-
+async def review_claim(callback: CallbackQuery, bot: Bot, approve: bool):
+    try:
+        _, task_s, worker_s = callback.data.split("_")
+        task_id, worker_id = int(task_s), int(worker_s)
+    except (ValueError, TypeError):
+        await callback.answer("Некорректный запрос.", show_alert=True)
+        return
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        task = await (await db.execute("SELECT * FROM tasks WHERE id=?", (task_id,))).fetchone()
+        claim = await (await db.execute("""SELECT * FROM claims
+            WHERE task_id=? AND worker_id=? AND status='submitted'""",
+            (task_id, worker_id))).fetchone()
         if not task or not claim:
             await db.rollback()
             await callback.answer("Заявка уже обработана.", show_alert=True)
             return
-
         if callback.from_user.id != task["owner_id"]:
             await db.rollback()
-            await callback.answer("Только владелец задания может подтвердить.", show_alert=True)
+            await callback.answer("Только владелец задания может проверить.", show_alert=True)
             return
-
-        if task["status"] != "active" or task["completed"] >= task["quantity"]:
-            await db.rollback()
-            await callback.answer("Задание уже закрыто.", show_alert=True)
-            return
-
-        reward = task["reward"]
-
-        if task["remaining_budget"] < reward:
-            await db.rollback()
-            await callback.answer("Недостаточно средств в резерве.", show_alert=True)
-            return
-
-        await db.execute("""
-            UPDATE users SET balance=balance+?
-            WHERE user_id=?
-        """, (reward, worker_id))
-
-        await db.execute("""
-            UPDATE claims SET status='approved'
-            WHERE id=?
-        """, (claim["id"],))
-
-        new_completed = task["completed"] + 1
-        new_status = (
-            "completed"
-            if new_completed >= task["quantity"]
-            else "active"
-        )
-        new_remaining_budget = task["remaining_budget"] - reward
-
-        await db.execute("""
-            UPDATE tasks
-            SET completed=?, remaining_budget=?, status=?
-            WHERE id=?
-        """, (
-            new_completed,
-            new_remaining_budget,
-            new_status,
-            task_id
-        ))
-
+        if approve:
+            if task["status"] != "active" or task["completed"] >= task["quantity"] or task["remaining_budget"] < task["reward"]:
+                await db.rollback()
+                await callback.answer("Задание закрыто или резерв исчерпан.", show_alert=True)
+                return
+            await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?",
+                             (task["reward"], worker_id))
+            completed = task["completed"] + 1
+            remaining = task["remaining_budget"] - task["reward"]
+            status = "completed" if completed >= task["quantity"] else "active"
+            await db.execute("UPDATE tasks SET completed=?, remaining_budget=?, status=? WHERE id=?",
+                             (completed, remaining, status, task_id))
+            await db.execute("UPDATE claims SET status='approved', reviewed_at=CURRENT_TIMESTAMP WHERE id=?",
+                             (claim["id"],))
+        else:
+            await db.execute("UPDATE claims SET status='rejected', reviewed_at=CURRENT_TIMESTAMP WHERE id=?",
+                             (claim["id"],))
         await db.commit()
-
     try:
         await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
+    except TelegramBadRequest:
         pass
-
-    await callback.answer("Выплата подтверждена!")
-
+    await callback.answer("Одобрено, BOOST начислены." if approve else "Заявка отклонена.")
     try:
-        await bot.send_message(
-            worker_id,
-            "✅ <b>Задание подтверждено!</b>\n\n"
-            f"Тебе начислено: <b>{reward:,} BOOST</b>.",
-            parse_mode="HTML"
-        )
+        await bot.send_message(worker_id,
+            (f"✅ Задание #{task_id} подтверждено. Начислено {task['reward']:,} BOOST."
+             if approve else f"❌ Заявка на задание #{task_id} отклонена."))
     except Exception:
         pass
-
-    if new_status == "completed":
+    if approve and status == "completed":
         try:
-            await bot.send_message(
-                task["owner_id"],
-                f"🏁 Задание #{task_id} полностью выполнено."
-            )
+            await bot.send_message(task["owner_id"], f"🏁 Задание #{task_id} полностью выполнено.")
         except Exception:
             pass
 
-# =========================================================
-# Application startup
-# =========================================================
+
+@dp.callback_query(F.data.startswith("approve_"))
+async def approve_handler(callback: CallbackQuery, bot: Bot):
+    await review_claim(callback, bot, True)
+
+
+@dp.callback_query(F.data.startswith("reject_"))
+async def reject_handler(callback: CallbackQuery, bot: Bot):
+    await review_claim(callback, bot, False)
+
+
+@dp.message(Command("cancel_task"))
+async def cancel_task_handler(message: Message):
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer("Формат: /cancel_task ID")
+        return
+    task_id = int(parts[1])
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        task = await (await db.execute(
+            "SELECT * FROM tasks WHERE id=? AND owner_id=? AND status='active'",
+            (task_id, message.from_user.id))).fetchone()
+        if not task:
+            await db.rollback()
+            await message.answer("Активное задание не найдено.")
+            return
+        await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?",
+                         (task["remaining_budget"], message.from_user.id))
+        await db.execute("UPDATE tasks SET status='cancelled', remaining_budget=0 WHERE id=?",
+                         (task_id,))
+        await db.execute("""UPDATE claims SET status='cancelled'
+            WHERE task_id=? AND status IN ('claimed','submitted')""", (task_id,))
+        await db.commit()
+    await message.answer(f"Задание #{task_id} отменено. Возвращено {task['remaining_budget']:,} BOOST.")
+
+
+@dp.callback_query(F.data == "ref")
+async def ref_handler(callback: CallbackQuery, bot: Bot):
+    me = await bot.get_me()
+    async with db_connect() as db:
+        invited = await (await db.execute(
+            "SELECT COUNT(*) AS n FROM users WHERE referrer=?", (callback.from_user.id,))).fetchone()
+    link = f"https://t.me/{me.username}?start=ref_{callback.from_user.id}"
+    await safe_edit(callback.message,
+        "🔗 <b>РЕФЕРАЛЬНАЯ ПРОГРАММА</b>\n\n"
+        f"Приглашено: <b>{invited['n']}</b>\n"
+        "Получай 5% от первого пополнения приглашённого пользователя в BOOST.\n\n"
+        f"Твоя ссылка:\n<code>{link}</code>", back_keyboard())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "help")
+async def help_handler(callback: CallbackQuery):
+    await safe_edit(callback.message,
+        "ℹ️ <b>ПОМОЩЬ BOOSTORA</b>\n\n"
+        "• BOOST — внутренняя валюта.\n"
+        "• Пополнение — Telegram Stars.\n"
+        "• Создание заданий резервирует BOOST и комиссию 10%.\n"
+        "• Исполнитель отправляет подтверждение командой /proof.\n"
+        "• Владелец задания проверяет доказательство.\n"
+        "• Неиспользованный резерв возвращается через /cancel_task ID.\n"
+        "• Пользовательский вывод реальных денег не предусмотрен.",
+        back_keyboard())
+    await callback.answer()
+
+
+@dp.message(Command("admin"))
+async def admin_handler(message: Message):
+    if not is_admin(message.from_user.id):
+        await message.answer("⛔ Команда доступна только администратору.")
+        return
+    async with db_connect() as db:
+        users = await (await db.execute("SELECT COUNT(*) AS n FROM users")).fetchone()
+        tasks = await (await db.execute("SELECT COUNT(*) AS n FROM tasks")).fetchone()
+        payments = await (await db.execute("SELECT COALESCE(SUM(stars),0) AS n FROM payments")).fetchone()
+        balances = await (await db.execute("SELECT COALESCE(SUM(balance),0) AS n FROM users")).fetchone()
+    await message.answer(
+        "🛡 <b>BOOSTORA ADMIN</b>\n\n"
+        f"Пользователей: {users['n']}\nЗаданий: {tasks['n']}\n"
+        f"Получено Stars: {payments['n']} ⭐\n"
+        f"Суммарные балансы: {balances['n']:,} BOOST\n\n"
+        "Команды:\n/give USER_ID BOOST\n/ban USER_ID\n/unban USER_ID\n"
+        "/user USER_ID\n/broadcast ТЕКСТ", parse_mode="HTML")
+
+
+@dp.message(Command("user"))
+async def admin_user_handler(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    p = (message.text or "").split()
+    if len(p) != 2 or not p[1].isdigit():
+        await message.answer("Формат: /user USER_ID")
+        return
+    user = await get_user(int(p[1]))
+    if not user:
+        await message.answer("Пользователь не найден.")
+        return
+    await message.answer(
+        f"ID: {user['user_id']}\nUsername: @{html.escape(user['username'] or '—')}\n"
+        f"Баланс: {user['balance']:,} BOOST\nБан: {user['banned']}\n"
+        f"Предупреждения: {user['warnings']}")
+
+
+@dp.message(Command("give"))
+async def admin_give_handler(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    p = (message.text or "").split()
+    if len(p) != 3 or not p[1].isdigit() or not p[2].isdigit() or int(p[2]) <= 0:
+        await message.answer("Формат: /give USER_ID BOOST")
+        return
+    async with db_connect() as db:
+        cur = await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?",
+                               (int(p[2]), int(p[1])))
+        await db.commit()
+    await message.answer("Баланс начислен." if cur.rowcount else "Пользователь не найден.")
+
+
+async def set_ban(message: Message, banned: int):
+    if not is_admin(message.from_user.id):
+        return
+    p = (message.text or "").split()
+    if len(p) != 2 or not p[1].isdigit():
+        await message.answer("Формат: /ban USER_ID")
+        return
+    async with db_connect() as db:
+        cur = await db.execute("UPDATE users SET banned=? WHERE user_id=?", (banned, int(p[1])))
+        await db.commit()
+    await message.answer("Готово." if cur.rowcount else "Пользователь не найден.")
+
+
+@dp.message(Command("ban"))
+async def ban_handler(message: Message):
+    await set_ban(message, 1)
+
+
+@dp.message(Command("unban"))
+async def unban_handler(message: Message):
+    await set_ban(message, 0)
+
+
+@dp.message(Command("broadcast"))
+async def broadcast_handler(message: Message, bot: Bot):
+    if not is_admin(message.from_user.id):
+        return
+    text = (message.text or "").partition(" ")[2].strip()
+    if not text:
+        await message.answer("Формат: /broadcast текст сообщения")
+        return
+    async with db_connect() as db:
+        rows = await (await db.execute("SELECT user_id FROM users WHERE banned=0")).fetchall()
+    sent = failed = 0
+    for row in rows:
+        try:
+            await bot.send_message(row["user_id"], text)
+            sent += 1
+        except Exception:
+            failed += 1
+        await asyncio.sleep(0.04)
+    await message.answer(f"Рассылка завершена. Отправлено: {sent}, ошибок: {failed}.")
+
 
 async def main():
     if not BOT_TOKEN:
-        raise RuntimeError(
-            "BOT_TOKEN is not set. Add BOT_TOKEN in Railway Variables."
-        )
-
+        raise RuntimeError("BOT_TOKEN is not set in Railway Variables.")
     await init_db()
-
     bot = Bot(token=BOT_TOKEN)
     try:
-        print("BOOSTORA is starting...")
-        await dp.start_polling(bot)
+        await bot.delete_webhook(drop_pending_updates=False)
+        log.info("BOOSTORA 2.0 starting; admin configured=%s", bool(ADMIN_ID))
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         await bot.session.close()
 
