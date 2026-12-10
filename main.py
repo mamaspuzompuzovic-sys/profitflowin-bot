@@ -4858,7 +4858,7 @@ async def news_publisher_loop(bot: Bot):
                 should_send, promo_code = await reserve_news_publication(slot)
                 if should_send:
                     caption = news_caption(slot, promo_code)
-                    seed = slot.toordinal() * 24 + slot.hour
+                    seed = slot.toordinal() * 37 + slot.hour
                     photo = make_news_image(seed)
                     try:
                         await bot.send_photo(
