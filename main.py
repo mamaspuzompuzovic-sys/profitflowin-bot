@@ -743,6 +743,7 @@ async def proof_handler(message: Message, bot: Bot):
     proof = parts[2][:1000]
 
     async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
         cursor = await db.execute("""
             SELECT c.id, t.owner_id, t.reward
             FROM claims c
@@ -753,13 +754,18 @@ async def proof_handler(message: Message, bot: Bot):
         claim = await cursor.fetchone()
 
         if not claim:
+            await db.rollback()
             await message.answer("Активное задание не найдено.")
             return
 
         await db.execute("""
             UPDATE claims SET status='submitted', proof=?
-            WHERE id=?
+            WHERE id=? AND status='claimed'
         """, (proof, claim["id"]))
+        if db.total_changes == 0:
+            await db.rollback()
+            await message.answer("Подтверждение уже отправлено.")
+            return
         await db.commit()
 
     keyboard = InlineKeyboardMarkup(inline_keyboard=[[
@@ -1018,6 +1024,18 @@ async def promo_handler(message: Message):
         await db.commit()
     await message.answer(
         f"🎉 Промокод активирован! Начислено {promo['amount']:,} BOOST."
+    )
+
+
+
+
+@dp.message(Command("myid"))
+async def myid_handler(message: Message):
+    await message.answer(
+        f"Твой Telegram ID: <code>{message.from_user.id}</code>\n"
+        "Используй его для настройки ADMIN_ID в Railway Variables, "
+        "если это твой бот.",
+        parse_mode="HTML"
     )
 
 
