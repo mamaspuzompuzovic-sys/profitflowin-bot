@@ -737,6 +737,10 @@ async def claim_handler(callback: CallbackQuery):
 
 @dp.message(Command("proof"))
 async def proof_handler(message: Message, bot: Bot):
+    if await is_banned(message.from_user.id):
+        await message.answer("⛔ Доступ ограничен.")
+        return
+
     parts = (message.text or "").split(maxsplit=2)
 
     if len(parts) < 3 or not parts[1].isdigit():
@@ -864,10 +868,12 @@ async def approve_handler(callback: CallbackQuery, bot: Bot):
             VALUES (?, ?, 'task_reward', ?)
         """, (worker_id, reward, f"task:{task_id}"))
 
-        cursor = await db.execute(
-            "SELECT referrer FROM users WHERE user_id=?",
-            (worker_id,)
-        )
+        cursor = await db.execute("""
+            SELECT u.referrer
+            FROM users u
+            JOIN users r ON r.user_id=u.referrer AND r.banned=0
+            WHERE u.user_id=?
+        """, (worker_id,))
         worker_row = await cursor.fetchone()
         if worker_row and worker_row["referrer"]:
             referral_bonus = 5000
