@@ -280,3 +280,19 @@ def test_rejected_claim_releases_slot_and_cannot_be_approved(database):
             return rejected.rowcount, active, approval.rowcount
 
     assert run(scenario()) == (1, 0, 0)
+
+@pytest.mark.parametrize(
+    "link, expected",
+    [
+        ("https://t.me/example_channel", True),
+        ("https://telegram.me/example", True),
+        ("http://t.me/example", False),
+        ("https://example.com/channel", False),
+        ("javascript:alert(1)", False),
+        ("https://t.me.evil.example/channel", False),
+        ("https://user:pass@t.me/channel", False),
+        ("https://t.me", False),
+    ],
+)
+def test_task_links_are_limited_to_trusted_telegram_https_hosts(link, expected):
+    assert main.is_valid_task_link(link) is expected
