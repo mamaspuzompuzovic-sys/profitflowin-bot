@@ -399,7 +399,8 @@ async def topup_handler(callback: CallbackQuery):
         "не являющаяся денежным балансом.",
         reply_markup=keyboard,
         parse_mode="HTML"
-    )    await callback.answer()
+    )
+    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("buy_"))
