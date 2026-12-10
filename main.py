@@ -30,8 +30,8 @@ APP_NAME = "BOOSTORA"
 CURRENCY = "BOOST"
 COMMISSION = 0.10
 REFERRAL_RATE = 0.05
-# Fixed exchange rate: 1 Telegram Star = 1,800 internal BOOST.
-STAR_PACKAGES = {stars: stars * 1_800 for stars in (
+# Fixed exchange rate: 1 Telegram Star = 1,300 internal BOOST.
+STAR_PACKAGES = {stars: stars * 1_300 for stars in (
     25, 50, 75, 100, 125, 150, 200, 250, 300, 400, 500,
     600, 750, 900, 1_000, 1_250, 1_500, 1_750, 2_000,
     2_250, 2_500, 2_750, 3_000, 3_250, 3_500, 3_750,
