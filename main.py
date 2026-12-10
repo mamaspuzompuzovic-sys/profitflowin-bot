@@ -929,7 +929,8 @@ def admin_reply_keyboard():
         keyboard=[
             [KeyboardButton(text="📨 Обращения"), KeyboardButton(text="🛠 Админ-панель")],
             [KeyboardButton(text="💰 Финансы"), KeyboardButton(text="💳 Платежи")],
-            [KeyboardButton(text="🎁 Начислить BOOST"), KeyboardButton(text="✖️ Отменить ответ")],
+            [KeyboardButton(text="🎁 Начислить BOOST"), KeyboardButton(text="🎟 Промокоды")],
+            [KeyboardButton(text="✖️ Отменить ответ")],
             [KeyboardButton(text="🏠 Главное меню")],
         ],
         resize_keyboard=True,
@@ -4784,7 +4785,7 @@ async def mark_news_failed(slot, error):
 
 def news_caption(slot, promo_code=None):
     slot_index = int(((slot.hour - NEWS_ANCHOR_HOUR) % 24) / NEWS_INTERVAL_HOURS)
-    post_index = (slot.toordinal() * 8 + slot_index) % len(NEWS_POSTS)
+    post_index = (slot.toordinal() + slot_index) % len(NEWS_POSTS)
     title, body = NEWS_POSTS[post_index]
     lines = [f"✨ <b>{title}</b>", "", body]
     if promo_code:
