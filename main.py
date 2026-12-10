@@ -129,10 +129,11 @@ async def record_ledger(db, user_id, amount, operation, description="", referenc
     )).fetchone()
     if not balance:
         raise ValueError(f"Cannot record ledger for missing user {user_id}")
-    await db.execute("""INSERT INTO boost_ledger
+    cursor = await db.execute("""INSERT INTO boost_ledger
         (user_id, amount, balance_after, operation, description, reference)
         VALUES (?, ?, ?, ?, ?, ?)""",
         (user_id, amount, balance["balance"], operation, description, reference))
+    return cursor.lastrowid
 
 async def get_user(user_id):
     async with db_connect() as db:
@@ -259,7 +260,7 @@ async def topup_handler(callback: CallbackQuery):
     await safe_edit(callback.message,
         "💎 <b>ПОПОЛНЕНИЕ BOOST</b>\n\n"
         "Выбери сумму от 25 до 5 000 Telegram Stars.\n"
-        "Курс: 1 ⭐ = 1 800 BOOST.\n\n"
+        "Курс: 1 ⭐ = 1 550 BOOST.\n\n"
         "Оплата поступает владельцу бота, BOOST зачисляется на твой внутренний баланс. "
         "Вывод реальных денег пользователями не предусмотрен.", kb)
     await callback.answer()
@@ -412,21 +413,22 @@ async def create_task_handler(message: Message):
             return
         await db.execute("UPDATE users SET balance=balance-? WHERE user_id=?",
                          (budget, message.from_user.id))
-        await record_ledger(db, message.from_user.id, -budget, "task_budget",
-                            "Резерв наград нового задания")
+        budget_ledger_id = await record_ledger(
+            db, message.from_user.id, -budget, "task_budget",
+            "Резерв наград нового задания")
         await db.execute("UPDATE users SET balance=balance-? WHERE user_id=?",
                          (fee, message.from_user.id))
-        await record_ledger(db, message.from_user.id, -fee, "platform_fee",
-                            "Комиссия платформы 10%")
+        fee_ledger_id = await record_ledger(
+            db, message.from_user.id, -fee, "platform_fee",
+            "Комиссия платформы 10%")
         cur = await db.execute("""INSERT INTO tasks
             (owner_id, kind, link, reward, quantity, remaining_budget)
             VALUES (?, ?, ?, ?, ?, ?)""",
             (message.from_user.id, kind, link, reward, quantity, budget))
         task_id = cur.lastrowid
         await db.execute("""UPDATE boost_ledger SET reference=?
-            WHERE user_id=? AND reference IS NULL AND operation IN ('task_budget','platform_fee')
-              AND id >= (SELECT COALESCE(MAX(id), 0)-1 FROM boost_ledger)""",
-            (f"task:{task_id}", message.from_user.id))
+            WHERE id IN (?, ?)""",
+            (f"task:{task_id}", budget_ledger_id, fee_ledger_id))
         await db.commit()
     await message.answer(
         f"✅ <b>ЗАДАНИЕ #{task_id} СОЗДАНО</b>\nНаграда: {reward:,} BOOST\n"
