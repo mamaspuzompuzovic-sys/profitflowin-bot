@@ -45,6 +45,9 @@ MAX_TASK_QUANTITY = 1000
 
 dp = Dispatcher()
 
+# Temporary, per-admin wizard state for manual BOOST credits.
+admin_give_states = {}
+
 
 class SecurityMiddleware(BaseMiddleware):
     """Per-process abuse throttling and global ban enforcement."""
@@ -970,6 +973,55 @@ async def task_wizard_text_input(message: Message, bot: Bot):
                 for n in CHANNEL_PACKAGES
             ] + [[InlineKeyboardButton(text="⬅️ Отмена", callback_data="channel_home")]]))
         return
+    # Admin-only BOOST credit wizard, keyed by the authenticated admin ID.
+    if is_admin(uid) and uid in admin_give_states:
+        state = admin_give_states[uid]
+        raw = (message.text or "").strip().replace(" ", "").replace(",", "")
+        if state["stage"] == "user":
+            if not raw.isdigit() or int(raw) <= 0:
+                await message.answer("Введи корректный числовой Telegram ID пользователя.")
+                return
+            target_id = int(raw)
+            target = await get_user(target_id)
+            if not target:
+                await message.answer("❌ Пользователь не найден в BOOSTORA. Проверь ID.")
+                return
+            state.update(stage="amount", user_id=target_id)
+            await message.answer(
+                f"👤 Пользователь: <code>{target_id}</code>\\n"
+                f"Текущий баланс: <b>{target['balance']:,} BOOST</b>\\n\\n"
+                "Теперь отправь сумму для начисления (целое число от 1 до 1 000 000 000 000).",
+                parse_mode="HTML")
+            return
+        if state["stage"] == "amount":
+            if not raw.isdigit() or not 1 <= int(raw) <= 1_000_000_000_000:
+                await message.answer("❌ Введи целую сумму от 1 до 1 000 000 000 000 BOOST.")
+                return
+            amount = int(raw)
+            target_id = state["user_id"]
+            target = await get_user(target_id)
+            if not target:
+                admin_give_states.pop(uid, None)
+                await message.answer("❌ Пользователь больше не найден. Начни операцию заново.")
+                return
+            if target["balance"] + amount > 9_000_000_000_000_000:
+                await message.answer("❌ Итоговый баланс превышает допустимый предел.")
+                return
+            state.update(stage="confirm", amount=amount)
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="✅ Подтвердить начисление", callback_data="admin_give_confirm")],
+                [InlineKeyboardButton(text="✖️ Отмена", callback_data="admin_give_cancel")],
+            ])
+            await message.answer(
+                "🧾 <b>ПРОВЕРЬ НАЧИСЛЕНИЕ</b>\\n\\n"
+                f"Пользователь: <code>{target_id}</code>\\n"
+                f"Текущий баланс: <b>{target['balance']:,} BOOST</b>\\n"
+                f"Начислить: <b>+{amount:,} BOOST</b>\\n"
+                f"После операции: <b>{target['balance'] + amount:,} BOOST</b>\\n\\n"
+                "Подтверди операцию кнопкой ниже.",
+                reply_markup=kb, parse_mode="HTML")
+            return
+
     draft = await get_task_draft(message.from_user.id)
     if not draft:
         return
@@ -1516,16 +1568,149 @@ async def admin_handler(message: Message):
         tasks = await (await db.execute("SELECT COUNT(*) AS n FROM tasks")).fetchone()
         payments = await (await db.execute("SELECT COALESCE(SUM(stars),0) AS n FROM payments")).fetchone()
         balances = await (await db.execute("SELECT COALESCE(SUM(balance),0) AS n FROM users")).fetchone()
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Начислить BOOST", callback_data="admin_give_start")],
+        [InlineKeyboardButton(text="📊 Финансы", callback_data="admin_open_finance"),
+         InlineKeyboardButton(text="💳 Платежи", callback_data="admin_open_payments")],
+        [InlineKeyboardButton(text="📒 Проверить журнал", callback_data="admin_ledger_prompt")],
+    ])
     await message.answer(
-        "🛡 <b>BOOSTORA ADMIN</b>\n\n"
-        f"Пользователей: {users['n']}\nЗаданий: {tasks['n']}\n"
-        f"Получено Stars: {payments['n']} ⭐\n"
-        f"Суммарные балансы: {balances['n']:,} BOOST\n\n"
-        "Команды:\n/finance — финансовая сводка\n/payments — последние платежи\n"
-        "/give USER_ID BOOST\n/ledger USER_ID — история операций\n/ban USER_ID\n/unban USER_ID\n"
-        "/user USER_ID\n/security — события безопасности\n/appeals — очередь апелляций\n"
-        "/resolve ID allow|deny — решение по апелляции\n/broadcast ТЕКСТ\n"
-        "/backup — скачать резервную копию", parse_mode="HTML")
+        "🛡 <b>BOOSTORA ADMIN</b>\\n\\n"
+        f"Пользователей: {users['n']}\\nЗаданий: {tasks['n']}\\n"
+        f"Получено Stars: {payments['n']} ⭐\\n"
+        f"Суммарные балансы: {balances['n']:,} BOOST\\n\\n"
+        "Выбери действие кнопкой ниже.\\n\\n"
+        "Команды: /finance, /payments, /give USER_ID BOOST, /ledger USER_ID, "
+        "/user USER_ID, /ban USER_ID, /unban USER_ID, /security, /appeals, "
+        "/backup, /broadcast ТЕКСТ",
+        reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "admin_give_start")
+async def admin_give_start_handler(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Только владелец бота.", show_alert=True)
+        return
+    admin_give_states[callback.from_user.id] = {"stage": "user"}
+    await safe_edit(
+        callback.message,
+        "➕ <b>НАЧИСЛЕНИЕ BOOST · ШАГ 1/2</b>\\n\\n"
+        "Отправь Telegram ID пользователя, которому нужно начислить BOOST.",
+        InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="✖️ Отмена", callback_data="admin_give_cancel")
+        ]]))
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "admin_give_cancel")
+async def admin_give_cancel_handler(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Только владелец бота.", show_alert=True)
+        return
+    admin_give_states.pop(callback.from_user.id, None)
+    await safe_edit(callback.message, "Операция начисления отменена.", InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="⬅️ В админ-панель", callback_data="admin_open")
+    ]]))
+    await callback.answer("Отменено.")
+
+
+@dp.callback_query(F.data == "admin_give_confirm")
+async def admin_give_confirm_handler(callback: CallbackQuery, bot: Bot):
+    admin_id = callback.from_user.id
+    if not is_admin(admin_id):
+        await callback.answer("⛔ Только владелец бота.", show_alert=True)
+        return
+    state = admin_give_states.get(admin_id)
+    if not state or state.get("stage") != "confirm":
+        await callback.answer("Операция устарела. Начни заново.", show_alert=True)
+        return
+    target_id = state["user_id"]
+    amount = state["amount"]
+    async with db_connect() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        target = await (await db.execute(
+            "SELECT balance FROM users WHERE user_id=?", (target_id,))).fetchone()
+        if not target:
+            await db.rollback()
+            admin_give_states.pop(admin_id, None)
+            await callback.answer("Пользователь не найден.", show_alert=True)
+            return
+        if target["balance"] + amount > 9_000_000_000_000_000:
+            await db.rollback()
+            await callback.answer("Итоговый баланс превышает допустимый предел.", show_alert=True)
+            return
+        await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (amount, target_id))
+        await record_ledger(
+            db, target_id, amount, "admin_credit",
+            f"Ручное начисление администратором {admin_id}",
+            f"admin:{admin_id}:message:{callback.message.message_id}")
+        await db.execute(
+            "INSERT INTO security_events(user_id,event,details) VALUES(?,?,?)",
+            (target_id, "admin_credit", f"amount={amount}; admin_id={admin_id}"))
+        new_balance = target["balance"] + amount
+        await db.commit()
+    admin_give_states.pop(admin_id, None)
+    try:
+        await bot.send_message(
+            target_id,
+            f"🎁 Тебе начислено <b>+{amount:,} BOOST</b>.\\n"
+            f"Текущий баланс: <b>{new_balance:,} BOOST</b>",
+            parse_mode="HTML")
+    except Exception:
+        log.info("Could not notify credited user_id=%s about admin credit", target_id)
+    await safe_edit(
+        callback.message,
+        "✅ <b>BOOST УСПЕШНО НАЧИСЛЕНЫ</b>\\n\\n"
+        f"Пользователь: <code>{target_id}</code>\\n"
+        f"Начислено: <b>+{amount:,} BOOST</b>\\n"
+        f"Новый баланс: <b>{new_balance:,} BOOST</b>\\n\\n"
+        "Операция сохранена в журнале BOOST и журнале безопасности.",
+        InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="➕ Начислить ещё", callback_data="admin_give_start"),
+            InlineKeyboardButton(text="⬅️ В админ-панель", callback_data="admin_open")
+        ]]))
+    await callback.answer("Начисление выполнено.")
+
+
+@dp.callback_query(F.data == "admin_open")
+async def admin_open_handler(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Только владелец бота.", show_alert=True)
+        return
+    await safe_edit(callback.message, "🛡 <b>BOOSTORA ADMIN</b>\\nВыбери действие:", InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Начислить BOOST", callback_data="admin_give_start")],
+        [InlineKeyboardButton(text="📊 Финансы", callback_data="admin_open_finance"),
+         InlineKeyboardButton(text="💳 Платежи", callback_data="admin_open_payments")],
+        [InlineKeyboardButton(text="📒 Проверить журнал", callback_data="admin_ledger_prompt")],
+    ]))
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "admin_open_finance")
+async def admin_open_finance_handler(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Только владелец бота.", show_alert=True)
+        return
+    await callback.message.answer("Открой сводку командой /finance.")
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "admin_open_payments")
+async def admin_open_payments_handler(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Только владелец бота.", show_alert=True)
+        return
+    await callback.message.answer("Последние платежи: команда /payments.")
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "admin_ledger_prompt")
+async def admin_ledger_prompt_handler(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("⛔ Только владелец бота.", show_alert=True)
+        return
+    await callback.message.answer("История операций пользователя: /ledger USER_ID")
+    await callback.answer()
 
 
 @dp.message(Command("finance"))
