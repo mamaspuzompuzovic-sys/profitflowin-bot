@@ -233,9 +233,12 @@ class SecurityMiddleware(BaseMiddleware):
                             (user.id,)
                         )).fetchone())
             async with db_connect() as db:
-                accepted = bool(await (await db.execute(
-                    "SELECT 1 FROM user_consents WHERE user_id=?", (user.id,)
-                )).fetchone())
+                consent_row = await (await db.execute(
+                    "SELECT terms_version,privacy_version FROM user_consents WHERE user_id=?",
+                    (user.id,)
+                )).fetchone()
+                accepted = bool(consent_row and consent_row["terms_version"] == TERMS_VERSION
+                                and consent_row["privacy_version"] == PRIVACY_VERSION)
             allowed_message = (event.text or "").strip().lower().startswith("/start") or support_session or accepted
             if not allowed_message:
                 await event.answer("🔒 Сначала ознакомься с правилами и политикой конфиденциальности через /start.")
@@ -247,9 +250,14 @@ class SecurityMiddleware(BaseMiddleware):
             if event.data not in allowed_callbacks:
                 async with db_connect() as db:
                     consent = await (await db.execute(
-                        "SELECT 1 FROM user_consents WHERE user_id=?",
+                        "SELECT terms_version,privacy_version FROM user_consents WHERE user_id=?",
                         (user.id,)
                     )).fetchone()
+                if consent and not (
+                    consent["terms_version"] == TERMS_VERSION
+                    and consent["privacy_version"] == PRIVACY_VERSION
+                ):
+                    consent = None
                 if not consent:
                     await event.answer("Сначала прими правила и политику.", show_alert=True)
                     return None
