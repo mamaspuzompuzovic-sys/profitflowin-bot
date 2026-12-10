@@ -21,6 +21,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
     LabeledPrice, PreCheckoutQuery, FSInputFile,
+    ReplyKeyboardMarkup, KeyboardButton,
 )
 
 logging.basicConfig(level=logging.INFO, stream=sys.stdout)
@@ -458,6 +459,36 @@ def main_keyboard():
     ])
 
 
+def main_reply_keyboard():
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="📋 Задания"), KeyboardButton(text="🚀 Продвижение")],
+            [KeyboardButton(text="➕ Создать задание"), KeyboardButton(text="📊 Мои задания")],
+            [KeyboardButton(text="👤 Профиль"), KeyboardButton(text="💎 Пополнить")],
+            [KeyboardButton(text="🔗 Рефералы"), KeyboardButton(text="🆘 Помощь")],
+            [KeyboardButton(text="📜 Правила"), KeyboardButton(text="🔒 Конфиденциальность")],
+            [KeyboardButton(text="🏠 Главное меню")],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="Выбери раздел BOOSTORA…",
+    )
+
+
+def admin_reply_keyboard():
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="📨 Обращения"), KeyboardButton(text="🛠 Админ-панель")],
+            [KeyboardButton(text="💰 Финансы"), KeyboardButton(text="💳 Платежи")],
+            [KeyboardButton(text="🎁 Начислить BOOST"), KeyboardButton(text="✖️ Отменить ответ")],
+            [KeyboardButton(text="🏠 Главное меню")],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="Панель владельца BOOSTORA…",
+    )
+
+
 def back_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="home")]
@@ -545,6 +576,7 @@ async def consent_accept_handler(callback: CallbackQuery):
         await db.commit()
     await safe_edit(callback.message,
         "✅ <b>Согласие сохранено.</b>\nТеперь доступны все разделы BOOSTORA.", main_keyboard())
+    await callback.message.answer("⌨️ Главное меню BOOSTORA", reply_markup=main_reply_keyboard())
     await callback.answer("Добро пожаловать!")
 
 
@@ -596,11 +628,13 @@ async def start_handler(message: Message):
     if not await has_current_consent(message.from_user.id):
         await message.answer(consent_screen_text(), reply_markup=consent_keyboard(), parse_mode="HTML")
         return
+    if is_admin(message.from_user.id):
+        await message.answer("🛡 <b>Панель владельца BOOSTORA</b>\nИспользуй кнопки меню ниже.", reply_markup=admin_reply_keyboard(), parse_mode="HTML")
     await message.answer(
         "✨ <b>BOOSTORA</b>\nПлатформа заданий и вознаграждений.\n\n"
         "Выполняй задания, получай BOOST или создавай собственные.\n"
         "BOOST — внутренняя валюта, не реальные деньги.",
-        reply_markup=main_keyboard(), parse_mode="HTML")
+        reply_markup=main_reply_keyboard(), parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "home")
@@ -1155,7 +1189,7 @@ async def show_task_confirmation(message, user_id):
         f"Бюджет: {budget:,} BOOST\nКомиссия 10%: {fee:,} BOOST\n"
         f"<b>Всего: {total:,} BOOST</b>\nБаланс: {balance:,} BOOST\n"
         f"{'✅ Баланса достаточно.' if balance >= total else '⚠️ Не хватает ' + format(total-balance, ',') + ' BOOST.'}",
-        reply_markup=kb, parse_mode="HTML")
+        reply_markup=admin_reply_keyboard(), parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("tw_kind_"))
@@ -1174,6 +1208,86 @@ async def task_wizard_kind(callback: CallbackQuery):
         InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="✖️ Отмена", callback_data="tw_cancel")]]))
     await callback.answer()
+
+
+@dp.message(F.text.in_({
+    "📋 Задания", "🚀 Продвижение", "➕ Создать задание", "📊 Мои задания",
+    "👤 Профиль", "💎 Пополнить", "🔗 Рефералы", "🆘 Помощь",
+    "📜 Правила", "🔒 Конфиденциальность", "🏠 Главное меню",
+    "📨 Обращения", "🛠 Админ-панель", "💰 Финансы", "💳 Платежи",
+    "🎁 Начислить BOOST", "✖️ Отменить ответ"
+}))
+async def reply_menu_router(message: Message, bot: Bot):
+    uid = message.from_user.id
+    label = message.text
+    if label in {"📨 Обращения", "🛠 Админ-панель", "💰 Финансы", "💳 Платежи", "🎁 Начислить BOOST", "✖️ Отменить ответ"} and not is_admin(uid):
+        await message.answer("⛔ Эта кнопка доступна только владельцу.", reply_markup=main_reply_keyboard())
+        return
+    if label == "🏠 Главное меню":
+        if is_admin(uid):
+            await message.answer("🛡 <b>Панель владельца</b>\nВыбери нужный раздел или продолжай отвечать на обращение.", reply_markup=admin_reply_keyboard(), parse_mode="HTML")
+        await message.answer("✨ <b>BOOSTORA</b>\nВыбери раздел в меню ниже.", reply_markup=main_reply_keyboard(), parse_mode="HTML")
+    elif label == "👤 Профиль":
+        user = await get_user(uid)
+        if user:
+            await message.answer(
+                "👤 <b>ТВОЙ ПРОФИЛЬ</b>\n\n"
+                f"🆔 ID: <code>{user['user_id']}</code>\n"
+                f"💎 Баланс: <b>{user['balance']:,} BOOST</b>\n"
+                f"⚠️ Предупреждения: {user['warnings']}\n"
+                f"📅 В системе: {html.escape(str(user['joined_at']))}",
+                reply_markup=main_reply_keyboard(), parse_mode="HTML")
+    elif label == "📋 Задания":
+        await message.answer("📋 <b>Активные задания</b>\nНажми кнопку, чтобы открыть список доступных заданий.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔎 Открыть задания", callback_data="tasks")]]), parse_mode="HTML")
+    elif label == "🚀 Продвижение":
+        await message.answer("🚀 <b>Продвижение каналов</b>\nСоздавай кампании для своего канала или находи доступные кампании.", reply_markup=channel_menu_keyboard(), parse_mode="HTML")
+    elif label == "➕ Создать задание":
+        await message.answer("➕ <b>Создание задания</b>\nВыбери тип задания и следуй шагам мастера.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Начать создание", callback_data="create_help")]]), parse_mode="HTML")
+    elif label == "📊 Мои задания":
+        await message.answer("📊 <b>Управление заданиями</b>\nПросматривай свои кампании, ставь их на паузу, возобновляй или отменяй.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть мои задания", callback_data="task_owner_list")]]), parse_mode="HTML")
+    elif label == "💎 Пополнить":
+        await message.answer("💎 <b>Пополнение BOOST</b>\nВыбери пакет Telegram Stars. Платёж поступает владельцу сервиса, BOOST зачисляется на твой внутренний баланс.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Выбрать пакет", callback_data="topup")]]), parse_mode="HTML")
+    elif label == "🔗 Рефералы":
+        await message.answer("🔗 <b>Реферальная программа</b>\nПриглашай друзей и получай бонусы по правилам программы.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Моя реферальная ссылка", callback_data="ref")]]), parse_mode="HTML")
+    elif label == "🆘 Помощь":
+        await message.answer("🆘 <b>Центр помощи</b>\nОтвет поддержки придёт прямо сюда, в чат с BOOSTORA. Обычно отвечаем до 3 часов.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть поддержку", callback_data="help")]]), parse_mode="HTML")
+    elif label == "📜 Правила":
+        await message.answer(TERMS_TEXT, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔒 Политика конфиденциальности", callback_data="privacy_show")]]), parse_mode="HTML")
+    elif label == "🔒 Конфиденциальность":
+        await message.answer(PRIVACY_TEXT, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📜 Правила", callback_data="terms_show")]]), parse_mode="HTML")
+    elif label == "📨 Обращения":
+        async with db_connect() as db:
+            threads = await (await db.execute(
+                "SELECT id,user_id,updated_at FROM support_threads WHERE status='open' ORDER BY updated_at DESC LIMIT 20"
+            )).fetchall()
+        await message.answer("📨 <b>ОТКРЫТЫЕ ОБРАЩЕНИЯ</b>\nВсего показано: " + str(len(threads)), reply_markup=admin_reply_keyboard(), parse_mode="HTML")
+        for thread in threads:
+            kb = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="↩️ Ответить", callback_data=f"support_reply_{thread['id']}"),
+                InlineKeyboardButton(text="🔒 Закрыть", callback_data=f"support_close_{thread['id']}")
+            ]])
+            await message.answer(
+                f"Обращение <b>#{thread['id']}</b>\nПользователь: <code>{thread['user_id']}</code>\nОбновлено: {html.escape(str(thread['updated_at']))}",
+                reply_markup=kb, parse_mode="HTML")
+        if not threads:
+            await message.answer("Сейчас открытых обращений нет.")
+    elif label == "🛠 Админ-панель":
+        await admin_handler(message)
+        await message.answer("⌨️ Панель владельца", reply_markup=admin_reply_keyboard())
+    elif label == "💰 Финансы":
+        await message.answer("💰 <b>Финансы</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть финансы", callback_data="admin_open_finance")]]), parse_mode="HTML")
+    elif label == "💳 Платежи":
+        await message.answer("💳 <b>Платежи</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть платежи", callback_data="admin_open_payments")]]), parse_mode="HTML")
+    elif label == "🎁 Начислить BOOST":
+        await message.answer("🎁 <b>Начисление BOOST</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Начать начисление", callback_data="admin_give_start")]]), parse_mode="HTML")
+    elif label == "✖️ Отменить ответ":
+        async with db_connect() as db:
+            await db.execute("DELETE FROM support_reply_states WHERE admin_id=?", (uid,))
+            await db.commit()
+        await message.answer("Режим ответа отменён. Выбери другое обращение.", reply_markup=admin_reply_keyboard())
+    if is_admin(uid):
+        # Keep the owner keyboard visible while working in the admin chat.
+        pass
 
 
 @dp.message(F.text & ~F.text.startswith("/"))
